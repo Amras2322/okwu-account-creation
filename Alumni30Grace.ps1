@@ -163,10 +163,42 @@ function Get-EmployeeIdForms {
 # (ID_NUM, AlternateContact, AlternateContactTypeDefAppID, namemasterappid)
 # are known-good. NAME_MASTER / TELEPHONE / EMAIL_ADDRESS column names are not.
 # ---------------------------------------------------------------------------
+# Fallback used only when the SqlServer module cannot load (adsync's
+# SqlServer 22.3.0 throws FileNotFoundException for Azure.Core). Same query,
+# same database, no module dependency.
+function Invoke-J1QueryDirect {
+    param([string]$Query)
+
+    $connectionString = "Server=$serverName;Database=$databaseName;Integrated Security=True;Encrypt=True;TrustServerCertificate=True;Connect Timeout=15;Application Name=Alumni30Grace"
+    $connection = New-Object System.Data.SqlClient.SqlConnection $connectionString
+    try {
+        $connection.Open()
+        $command = $connection.CreateCommand()
+        $command.CommandText = $Query
+        $command.CommandTimeout = 0
+
+        $adapter = New-Object System.Data.SqlClient.SqlDataAdapter $command
+        $table = New-Object System.Data.DataTable
+        [void]$adapter.Fill($table)
+
+        return @($table.Rows | ForEach-Object {
+                [PSCustomObject]@{
+                    IdNumber        = [string]$_.IdNumber
+                    NameMasterAppID = [string]$_.NameMasterAppID
+                    GivenName       = [string]$_.GivenName
+                    Surname         = [string]$_.Surname
+                    PersonalEmail   = [string]$_.PersonalEmail
+                    MobilePhone     = [string]$_.MobilePhone
+                }
+            })
+    }
+    finally {
+        $connection.Dispose()
+    }
+}
+
 function Get-J1User {
     param([string]$Id)
-
-    Import-Module SqlServer -ErrorAction Stop
 
     $normalized = Get-NormalizedEmployeeId $Id
     $forms = Get-EmployeeIdForms $normalized
@@ -203,9 +235,17 @@ WHERE nm.ID_NUM IN ($idList)
 
     # Same call as 04-ProvisionJenzabar.ps1. -EncryptConnection is omitted: it is
     # deprecated in SqlServer v22, which encrypts by default anyway.
-    $rows = @(Invoke-Sqlcmd -Query $query -ServerInstance $serverName -Database $databaseName `
-            -QueryTimeout 0 -SuppressProviderContextWarning -OutputSqlErrors $true `
-            -TrustServerCertificate -ErrorAction Stop)
+    try {
+        Import-Module SqlServer -ErrorAction Stop
+        $rows = @(Invoke-Sqlcmd -Query $query -ServerInstance $serverName -Database $databaseName `
+                -QueryTimeout 0 -SuppressProviderContextWarning -OutputSqlErrors $true `
+                -TrustServerCertificate -ErrorAction Stop)
+    }
+    catch {
+        Write-Warning "Invoke-Sqlcmd is unavailable ($($_.Exception.Message))."
+        Write-Warning "Falling back to System.Data.SqlClient. 04-ProvisionJenzabar.ps1 uses the same SqlServer module and will fail the same way."
+        $rows = @(Invoke-J1QueryDirect -Query $query)
+    }
 
     return $rows
 }
