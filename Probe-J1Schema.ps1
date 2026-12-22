@@ -82,6 +82,10 @@ function Show-QueryResult {
         return
     }
 
+    if ($VerbosePreference -ne 'SilentlyContinue') {
+        Write-Host "SQL: $($Query.Trim())" -ForegroundColor DarkGray
+    }
+
     if ($List) {
         $table | Format-List | Out-String -Width 200 | Write-Host
     }
@@ -95,6 +99,18 @@ Write-Host "J1PRD probe" -ForegroundColor Green
 Write-Host "  Server  : $ServerInstance"
 Write-Host "  Database: $Database"
 Write-Host "  ID#     : $IdNumber (ID_NUM = $idValue)"
+
+# 0. Which server, database and login this client actually reached. If this
+#    disagrees with what Invoke-Sqlcmd reports, the two clients are not talking
+#    to the same place.
+Show-QueryResult -Title 'Connection identity' -Query @"
+SELECT @@SERVERNAME AS ServerName,
+       DB_NAME()    AS DatabaseName,
+       ORIGINAL_DB_NAME() AS OriginalDb,
+       SUSER_SNAME() AS LoginName,
+       (SELECT COUNT(*) FROM NAME_MASTER) AS NameMasterRows,
+       (SELECT COUNT(*) FROM NAME_MASTER WHERE ID_NUM = $idValue) AS RowsForThisId;
+"@
 
 # 1. The name record, by the ID# Jenzabar shows.
 Show-QueryResult -Title "NAME_MASTER where ID_NUM = $idValue" -List -Query @"
