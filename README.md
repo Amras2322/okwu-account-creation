@@ -101,7 +101,7 @@ Run on `adsync` in an elevated session:
 
 It looks the person up in `J1PRD` by ID#, **hard stops** if AD already has an account for that `employeeID`/`employeeNumber` (that is a returning student - use `05`), prints the full plan, and requires a typed `YES`. It then creates the account in `OU=Alumni 30Grace,DC=okwu,DC=edu` with `Department=Alumni`, `StudentGroup` and `StudentWireless` - the baseline every current 30Grace member shares - and hands off to `02 -> 03 -> 04` exactly like the pipeline. Missing personal email or mobile is a warning, not a stop: MFA is self-registered through SSPR.
 
-`04` provisions these users normally: its alumni block only matches `OU=Alumni-WebAccessOnly,OU=Alumni`, and 30Grace is a top-level OU.
+`04` provisions these users normally: its alumni block only matches `OU=Alumni-WebAccessOnly,OU=Alumni`, and 30Grace is a top-level OU. When J1 has no personal email on record (the only contact is the new OKWU address, `INSTITUTION_EMAIL='Y'`), `04` now skips the welcome email instead of throwing after the SQL inserts succeed.
 
 The J1 lookup uses `Invoke-Sqlcmd` with the minimal parameter set (`-Query`, `-ServerInstance`, `-Database`, `-TrustServerCertificate`). On `adsync`, adding `-QueryTimeout 0 -SuppressProviderContextWarning -OutputSqlErrors $true` to SqlServer 22.3.0 throws `FileNotFoundException: Azure.Core, Version=1.35.0.0`, so this script does not use them. If `Invoke-Sqlcmd` still fails it falls back to `System.Data.SqlClient` for that one query and says so.
 

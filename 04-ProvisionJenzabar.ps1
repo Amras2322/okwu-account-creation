@@ -413,7 +413,16 @@ contain any parts of your name<br></p>
 
 
 "@
- send-mailmessage -to "$emailaddress" -from "support@okwu.edu" -Bcc "accounts@okwu.edu"-subject "MyOKWU Login created" -bodyashtml $body -SmtpServer 10.0.5.16 
+ # A J1-only alumnus may have no personal email on record (the only contact is
+ # the new OKWU address, marked INSTITUTION_EMAIL='Y'). The SQL provisioning
+ # above has already succeeded, so skip the welcome mail instead of throwing and
+ # reporting the whole stage as failed.
+ if ([string]::IsNullOrWhiteSpace($emailaddress)) {
+     Write-Warning "No personal email on record for $adUsername; skipping the welcome email."
+ }
+ else {
+     send-mailmessage -to "$emailaddress" -from "support@okwu.edu" -Bcc "accounts@okwu.edu"-subject "MyOKWU Login created" -bodyashtml $body -SmtpServer 10.0.5.16
+ }
  Start-Sleep -Seconds 2.5
 }
 }
