@@ -233,9 +233,7 @@ function Invoke-J1QueryDirect {
 function Get-J1User {
     param([string]$Id)
 
-    # ID_NUM is int, so use the bare number. Quoted/IN() forms were observed
-    # returning no rows for an ID that = <int> returns, so this is deliberately
-    # a single value comparison.
+    # ID_NUM is int, so compare against the bare number.
     $idValue = [string][int](Get-NormalizedEmployeeId $Id)
 
     $query = @"

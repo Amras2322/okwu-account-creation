@@ -116,7 +116,7 @@ The J1PRD schema is confirmed (probed 2026-12):
 | `PersonalEmail` | `AlternateContactMethod` type `-1` where `INSTITUTION_EMAIL <> 'Y'` and not an `okwu.edu`/`okwustudents.edu` address, else `NAME_MASTER.EMAIL_ADDRESS` if non-institutional |
 | `MobilePhone` | `NAME_MASTER.MOBILE_PHONE`, else `OKWU_Phone_View.phone` |
 
-`ID_NUM` and `APPID` are `int`, so the zero-padding the AD lookups need is irrelevant here. Compare with `= <int>`: quoted `IN()` forms returned no rows for an ID that `= <int>` returns.
+`ID_NUM` and `APPID` are `int`, so the zero-padding the AD lookups need is irrelevant here. Compare with a bare integer (`= 7347`).
 
 To check a real person end to end, run the probe - its last section executes the exact query the script runs:
 

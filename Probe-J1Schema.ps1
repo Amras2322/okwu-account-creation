@@ -32,8 +32,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# ID_NUM is int. Compare with = <int>; quoted IN() forms have been observed
-# returning no rows for an ID that = <int> returns.
 $idValue = [string][int]($IdNumber.Trim() -replace '^0+', '')
 
 function Invoke-ProbeQuery {
@@ -50,7 +48,11 @@ function Invoke-ProbeQuery {
         $adapter = New-Object System.Data.SqlClient.SqlDataAdapter $command
         $table = New-Object System.Data.DataTable
         [void]$adapter.Fill($table)
-        return $table
+        # The comma is load-bearing: PowerShell enumerates a returned DataTable,
+        # so a single-row result would come back as a bare DataRow, which has no
+        # .Rows - and $null.Count is 0 in PS 5.1, so every one-row result would
+        # be reported as "(no rows)".
+        return ,$table
     }
     finally {
         $connection.Dispose()
@@ -87,10 +89,10 @@ function Show-QueryResult {
     }
 
     if ($List) {
-        $table | Format-List | Out-String -Width 200 | Write-Host
+        $table.Rows | Format-List | Out-String -Width 200 | Write-Host
     }
     else {
-        $table | Format-Table -AutoSize -Wrap | Out-String -Width 200 | Write-Host
+        $table.Rows | Format-Table -AutoSize -Wrap | Out-String -Width 200 | Write-Host
     }
 }
 
