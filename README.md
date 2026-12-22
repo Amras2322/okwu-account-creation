@@ -99,30 +99,42 @@ Run on `adsync` in an elevated session:
 .\Alumni30Grace.ps1 -IdNumber 190699
 ```
 
-It looks the person up in `J1PRD` by ID#, **hard stops** if AD already has an account for that `employeeID`/`employeeNumber` (that is a returning student - use `05`), prints the full plan, and requires a typed `YES`. It then creates the account in `OU=Alumni 30Grace,DC=okwu,DC=edu` with `Department=Alumni`, `StudentGroup` and `StudentWireless` - the baseline every current 30Grace member shares - and hands off to `02 -> 03 -> 04` exactly like the pipeline. Missing personal email or mobile is a warning, not a stop: MFA is self-registered through SSPR.
+It looks the person up in `J1PRD` by ID#, **hard stops** if AD already has an account for that `employeeID`/`employeeNumber` (that is a returning student - use `05`), prints the full plan, and requires a typed `YES`.
 
-`04` provisions these users normally: its alumni block only matches `OU=Alumni-WebAccessOnly,OU=Alumni`, and 30Grace is a top-level OU.
+If the account was created but the run died before `02/03/04` (for example the Entra sync or the Graph certificate failed), finish it with `-Resume` - it skips creation and re-runs only the sync and pipeline:
+
+```powershell
+.\Alumni30Grace.ps1 -IdNumber 7347 -Resume
+```
+
+**Run it elevated.** `Start-ADSyncSyncCycle` fails with `80070005` and the Graph certificate fails with `Keyset does not exist` unless the session has the Administrators group in its token; both work from an elevated session on `adsync`. It then creates the account in `OU=Alumni 30Grace,DC=okwu,DC=edu` with `Department=Alumni`, `StudentGroup` and `StudentWireless` - the baseline every current 30Grace member shares - and hands off to `02 -> 03 -> 04` exactly like the pipeline. Missing personal email or mobile is a warning, not a stop: MFA is self-registered through SSPR.
+
+`04` provisions these users normally: its alumni block only matches `OU=Alumni-WebAccessOnly,OU=Alumni`, and 30Grace is a top-level OU. When J1 has no personal email on record (the only contact is the new OKWU address, `INSTITUTION_EMAIL='Y'`), `04` now skips the welcome email instead of throwing after the SQL inserts succeed.
 
 The J1 lookup uses `Invoke-Sqlcmd` with the minimal parameter set (`-Query`, `-ServerInstance`, `-Database`, `-TrustServerCertificate`). On `adsync`, adding `-QueryTimeout 0 -SuppressProviderContextWarning -OutputSqlErrors $true` to SqlServer 22.3.0 throws `FileNotFoundException: Azure.Core, Version=1.35.0.0`, so this script does not use them. If `Invoke-Sqlcmd` still fails it falls back to `System.Data.SqlClient` for that one query and says so.
 
 ### Verifying the J1 query
 
-The `Get-J1User` query in `Alumni30Grace.ps1` is the only unverified piece - `jzowo-sql1.owo.jaas:1433` is not reachable from every workstation. Run this read-only probe on `adsync` and correct the query if the column names differ:
+The J1PRD schema is confirmed (probed 2026-12):
+
+| Field | Source |
+| --- | --- |
+| `GivenName` / `Surname` | `NAME_MASTER.FIRST_NAME` / `LAST_NAME` |
+| `NameMasterAppID` | `NAME_MASTER.APPID` (int) - the key `AlternateContactMethod.NameMasterAppID` joins on. The Jenzabar "ID #" is `ID_NUM`; they are different numbers (Michael Huffman: `ID_NUM` 7347, `APPID` 135230). There is no `NAME_MASTER_APPID` |
+| `PersonalEmail` | `AlternateContactMethod` type `-1` where `INSTITUTION_EMAIL <> 'Y'` and not an `okwu.edu`/`okwustudents.edu` address, else `NAME_MASTER.EMAIL_ADDRESS` if non-institutional |
+| `MobilePhone` | `NAME_MASTER.MOBILE_PHONE`, else `OKWU_Phone_View.phone` |
+
+`ID_NUM` and `APPID` are `int`, so the zero-padding the AD lookups need is irrelevant here. Compare with a bare integer (`= 7347`).
+
+To check a real person end to end, run the probe - its last section executes the exact query the script runs:
 
 ```powershell
-$testId = '97989'
-Invoke-Sqlcmd -ServerInstance 'jzowo-sql1.owo.jaas' -Database 'J1PRD' -Query @"
-SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE
-FROM INFORMATION_SCHEMA.COLUMNS
-WHERE COLUMN_NAME IN ('ID_NUM','NAME_MASTER_APPID','FIRST_NAME','LAST_NAME',
-                      'EMAIL_ADDRESS','PHONE_NUMBER','PHONE_TYPE','PRIMARY_FLAG')
-ORDER BY TABLE_NAME, ORDINAL_POSITION;"@ | Format-Table -AutoSize
-
-Invoke-Sqlcmd -ServerInstance 'jzowo-sql1.owo.jaas' -Database 'J1PRD' `
-    -Query "SELECT TOP 3 * FROM NAME_MASTER WHERE ID_NUM = '$testId'" | Format-List
+.\Probe-J1Schema.ps1 -IdNumber <real-id>
 ```
 
-Until the query is confirmed, `-CsvPath` accepts a one-row CSV with the feed headers (`GivenName, Surname, employeeID, PersonalEmail, MobilePhone, NameMasterAPPID`) and skips the J1 lookup entirely.
+It uses `System.Data.SqlClient` directly, because `Invoke-Sqlcmd` throws `FileNotFoundException: Azure.Core, Version=1.35.0.0` when called from inside a script on `adsync` (the same call works at the prompt).
+
+`-CsvPath` still accepts a one-row CSV with the feed headers (`GivenName, Surname, employeeID, PersonalEmail, MobilePhone, NameMasterAPPID`) and skips the J1 lookup entirely.
 
 ## Requirements
 

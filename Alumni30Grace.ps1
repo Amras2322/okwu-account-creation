@@ -25,8 +25,11 @@
     EXAMPLE USE (dry run - no AD writes, no pipeline run)
         .\Alumni30Grace.ps1 -IdNumber 190699 -WhatIf
 
-    EXAMPLE USE (real run)
+    EXAMPLE USE (real run - elevated session on adsync)
         .\Alumni30Grace.ps1 -IdNumber 190699
+
+    EXAMPLE USE (account created, but the sync or 02/03/04 failed)
+        .\Alumni30Grace.ps1 -IdNumber 190699 -Resume
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true)]
@@ -61,7 +64,12 @@ param(
 
     # Create the account only; skip 02/03/04. Useful when verifying in Entra
     # first.
-    [switch]$SkipPipeline
+    [switch]$SkipPipeline,
+
+    # Finish the pipeline for an account that already exists (created by an
+    # earlier run whose sync or 02/03/04 step failed). Skips creation, then runs
+    # the delta sync and 02/03/04 exactly as a fresh run would.
+    [switch]$Resume
 )
 
 $ErrorActionPreference = 'Stop'
@@ -155,17 +163,39 @@ function Get-EmployeeIdForms {
 }
 
 # ---------------------------------------------------------------------------
-# J1 LOOKUP  <<< the only unverified part of this script >>>
+# J1 LOOKUP  <<< partially unverified >>>
 #
-# The column names below are a best guess for J1PRD. Verify them with the
-# read-only probe in the README before the first real run, or pass -CsvPath.
-# AlternateContactMethod is the one table 04 already writes, so its columns
-# (ID_NUM, AlternateContact, AlternateContactTypeDefAppID, namemasterappid)
-# are known-good. NAME_MASTER / TELEPHONE / EMAIL_ADDRESS column names are not.
+# Known-good (04-ProvisionJenzabar.ps1 writes them): AlternateContactMethod
+# columns ID_NUM, AlternateContact, AlternateContactTypeDefAppID.
+# NAME_MASTER (ID_NUM, NAME_MASTER_APPID, FIRST_NAME, LAST_NAME) is a strong
+# assumption and resolves in J1PRD. TELEPHONE does NOT exist - the phone lookup
+# below is a placeholder until the schema probe identifies the real table.
 # ---------------------------------------------------------------------------
-# Fallback used only when the SqlServer module cannot load (adsync's
-# SqlServer 22.3.0 throws FileNotFoundException for Azure.Core). Same query,
-# same database, no module dependency.
+
+# Runs one read-only query. Tries Invoke-Sqlcmd first (the module the other
+# scripts use) and falls back to System.Data.SqlClient, which needs no module.
+# On adsync, Invoke-Sqlcmd throws FileNotFoundException for Azure.Core when
+# called from inside a script, even though the identical call succeeds at the
+# prompt, so the fallback is the path that actually runs.
+function Invoke-J1Query {
+    param([string]$Query)
+
+    try {
+        Import-Module SqlServer -ErrorAction SilentlyContinue
+        $rows = @(Invoke-Sqlcmd -Query $Query -ServerInstance $serverName -Database $databaseName `
+                -TrustServerCertificate -ErrorAction SilentlyContinue)
+        if ($rows.Count -gt 0) { return $rows }
+        # Zero rows is ambiguous: no match, or Invoke-Sqlcmd failed quietly.
+        # Re-run directly - a genuine no-match still comes back empty.
+        Write-Verbose "Invoke-Sqlcmd returned nothing; retrying via System.Data.SqlClient."
+    }
+    catch {
+        Write-Verbose "Invoke-Sqlcmd failed ($($_.Exception.Message)); using System.Data.SqlClient."
+    }
+
+    return @(Invoke-J1QueryDirect -Query $Query)
+}
+
 function Invoke-J1QueryDirect {
     param([string]$Query)
 
@@ -182,14 +212,11 @@ function Invoke-J1QueryDirect {
         [void]$adapter.Fill($table)
 
         return @($table.Rows | ForEach-Object {
-                [PSCustomObject]@{
-                    IdNumber        = [string]$_.IdNumber
-                    NameMasterAppID = [string]$_.NameMasterAppID
-                    GivenName       = [string]$_.GivenName
-                    Surname         = [string]$_.Surname
-                    PersonalEmail   = [string]$_.PersonalEmail
-                    MobilePhone     = [string]$_.MobilePhone
+                $values = @{}
+                foreach ($column in $table.Columns) {
+                    $values[$column.ColumnName] = [string]$_[($column.ColumnName)]
                 }
+                [PSCustomObject]$values
             })
     }
     finally {
@@ -197,59 +224,84 @@ function Invoke-J1QueryDirect {
     }
 }
 
+# Schema confirmed against J1PRD (2026-12):
+#   NAME_MASTER  ID_NUM int (the Jenzabar "ID #"), APPID int (the row key that
+#                AlternateContactMethod.NameMasterAppID points at), FIRST_NAME,
+#                LAST_NAME, EMAIL_ADDRESS varchar(60), MOBILE_PHONE numeric
+#   AlternateContactMethod  NameMasterAppID, AlternateContact,
+#                AlternateContactTypeDefAppID (-1 = email, 47,687 rows),
+#                INSTITUTION_EMAIL, IsPreferred, NOTIFICATION_ENABLED
+#   OKWU_Phone_View  ID_NUM, phonetype, phone  (fallback when MOBILE_PHONE is empty)
+# TELEPHONE and NAME_MASTER_APPID do not exist.
+#
+# Two different keys, verified against Michael Huffman (ID_NUM 7347, APPID
+# 135230): a person is looked up by ID_NUM, but the value 04 writes to
+# AlternateContactMethod.NameMasterAppID is APPID. Joining on ID_NUM instead
+# only works when the two numbers happen to collide.
 function Get-J1User {
     param([string]$Id)
 
-    $normalized = Get-NormalizedEmployeeId $Id
-    $forms = Get-EmployeeIdForms $normalized
-    # $Id is validated as digits-only by the parameter block, and every form is
-    # derived from it, so there is nothing to inject here.
-    $idList = ($forms | ForEach-Object { "'$_'" }) -join ','
+    # ID_NUM is int, so compare against the bare number.
+    $idValue = [string][int](Get-NormalizedEmployeeId $Id)
 
     $query = @"
 SELECT
-    nm.ID_NUM            AS IdNumber,
-    nm.NAME_MASTER_APPID AS NameMasterAppID,
-    nm.FIRST_NAME        AS GivenName,
-    nm.LAST_NAME         AS Surname,
-    em.AlternateContact  AS PersonalEmail,
-    tel.PHONE_NUMBER     AS MobilePhone
+    nm.ID_NUM   AS IdNumber,
+    nm.APPID    AS NameMasterAppID,
+    nm.FIRST_NAME AS GivenName,
+    nm.LAST_NAME  AS Surname,
+    COALESCE(
+        em.AlternateContact,
+        CASE
+            WHEN nm.EMAIL_ADDRESS NOT LIKE '%@okwu.edu'
+             AND nm.EMAIL_ADDRESS NOT LIKE '%@okwustudents.edu'
+            THEN NULLIF(LTRIM(RTRIM(nm.EMAIL_ADDRESS)), '')
+        END
+    ) AS PersonalEmail,
+    COALESCE(
+        NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), nm.MOBILE_PHONE))), ''),
+        ph.phone
+    ) AS MobilePhone
 FROM NAME_MASTER nm
 OUTER APPLY (
     SELECT TOP 1 a.AlternateContact
     FROM AlternateContactMethod a
-    WHERE a.ID_NUM = nm.ID_NUM
-      AND a.AlternateContactTypeDefAppID = '-1'
+    WHERE a.NameMasterAppID = nm.APPID
+      AND a.AlternateContactTypeDefAppID = -1
       AND a.AlternateContact LIKE '%@%'
-    ORDER BY a.NOTIFICATION_ENABLED DESC, a.AlternateContact
+      AND ISNULL(a.INSTITUTION_EMAIL, 'N') <> 'Y'
+      AND a.AlternateContact NOT LIKE '%@okwu.edu'
+      AND a.AlternateContact NOT LIKE '%@okwustudents.edu'
+    ORDER BY a.IsPreferred DESC, a.NOTIFICATION_ENABLED DESC, a.AlternateContact
 ) em
 OUTER APPLY (
-    SELECT TOP 1 t.PHONE_NUMBER
-    FROM TELEPHONE t
-    WHERE t.ID_NUM = nm.ID_NUM
-      AND t.PHONE_TYPE IN ('CELL', 'MOBILE', 'C')
-    ORDER BY t.PRIMARY_FLAG DESC, t.PHONE_NUMBER
-) tel
-WHERE nm.ID_NUM IN ($idList)
+    SELECT TOP 1 p.phone
+    FROM OKWU_Phone_View p
+    WHERE p.ID_NUM = nm.ID_NUM
+      AND LTRIM(RTRIM(ISNULL(p.phone, ''))) <> ''
+    ORDER BY CASE
+                 WHEN p.phonetype LIKE '%cell%' OR p.phonetype LIKE '%mobile%' THEN 0
+                 ELSE 1
+             END
+) ph
+WHERE nm.ID_NUM = $idValue
 "@
 
-    # Deliberately the minimal parameter set that works on adsync. 04 passes
-    # -QueryTimeout 0 -SuppressProviderContextWarning -OutputSqlErrors $true as
-    # well, but on SqlServer 22.3.0 that combination throws
-    # "Could not load file or assembly 'Azure.Core, Version=1.35.0.0'" even
-    # though the same query without them succeeds. Nothing here needs them.
-    try {
-        Import-Module SqlServer -ErrorAction Stop
-        $rows = @(Invoke-Sqlcmd -Query $query -ServerInstance $serverName -Database $databaseName `
-                -TrustServerCertificate -ErrorAction Stop)
-    }
-    catch {
-        Write-Warning "Invoke-Sqlcmd failed ($($_.Exception.Message))."
-        Write-Warning "Falling back to System.Data.SqlClient for this query only."
-        $rows = @(Invoke-J1QueryDirect -Query $query)
+    $rows = @(Invoke-J1Query -Query $query)
+
+    $people = @()
+    foreach ($row in $rows) {
+        $people += [PSCustomObject]@{
+            IdNumber        = ([string]$row.IdNumber).Trim()
+            NameMasterAppID = ([string]$row.NameMasterAppID).Trim()
+            GivenName       = ([string]$row.GivenName).Trim()
+            Surname         = ([string]$row.Surname).Trim()
+            PersonalEmail   = ([string]$row.PersonalEmail).Trim()
+            MobilePhone     = ([string]$row.MobilePhone).Trim()
+        }
     }
 
-    return $rows
+    return $people
 }
 
 # ---------------------------------------------------------------------------
@@ -273,14 +325,24 @@ foreach ($form in $idForms) {
 $idMatches = @($idMatches | Where-Object { $_ } | Sort-Object -Property DistinguishedName -Unique)
 
 if ($idMatches.Count -gt 0) {
-    Write-Host ""
-    Write-Host "STOP: an AD account already exists for ID# $IdNumber." -ForegroundColor Red
-    $idMatches | Select-Object SamAccountName, Enabled, UserPrincipalName, DistinguishedName |
-        Format-Table -AutoSize -Wrap | Out-String | Write-Host
-    Write-Host "This script only creates missing accounts. Use 05-ReAdmitAccounts.ps1 for a" -ForegroundColor Yellow
-    Write-Host "returning student, or resolve the duplicate manually." -ForegroundColor Yellow
-    try { Stop-Transcript } catch {}
-    exit 2
+    # -Resume continues against the single existing account. Anything else stops:
+    # this script creates accounts, it does not repair them.
+    $canResume = $Resume -and $idMatches.Count -eq 1
+    if (-not $canResume) {
+        Write-Host ""
+        Write-Host "STOP: an AD account already exists for ID# $IdNumber." -ForegroundColor Red
+        $idMatches | Select-Object SamAccountName, Enabled, UserPrincipalName, DistinguishedName |
+            Format-Table -AutoSize -Wrap | Out-String | Write-Host
+        if ($idMatches.Count -gt 1) {
+            Write-Host "$($idMatches.Count) accounts share this ID; resolve the duplicate manually." -ForegroundColor Yellow
+        }
+        else {
+            Write-Host "This script only creates missing accounts. Use 05-ReAdmitAccounts.ps1 for a" -ForegroundColor Yellow
+            Write-Host "returning student, or re-run with -Resume to finish the pipeline for this account." -ForegroundColor Yellow
+        }
+        try { Stop-Transcript } catch {}
+        exit 2
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -337,135 +399,185 @@ if ([string]::IsNullOrWhiteSpace($person.MobilePhone)) {
     Write-Warning "No mobile phone in J1 for ID# $IdNumber. No mobile authentication method will be created; the student self-registers MFA."
 }
 
-# ---------------------------------------------------------------------------
-# 3. Resolve the username (namesakes get a numbered suffix)
-# ---------------------------------------------------------------------------
-$BaseSamAccountName = Get-BaseSamAccountName -GivenName $person.GivenName -Surname $person.Surname
-$BaseName           = "$($person.GivenName) $($person.Surname)"
-$SamAccountName     = $BaseSamAccountName
-$Name               = $BaseName
-$suffix             = 0
-
-while ($true) {
-    $candidate = Get-SamAccountNameCandidate -BaseSamAccountName $BaseSamAccountName -Suffix $suffix
-    $candidateUpn = "$candidate@$UPNSuffix"
-    $candidateName = if ($suffix -gt 0) { "$BaseName $suffix" } else { $BaseName }
-    $cn = $candidateName -replace '([\\,+"<>;=])', '\$1'
-
-    $taken = $false
-    if (Get-ADUser -Filter "SamAccountName -eq '$candidate'" -ErrorAction SilentlyContinue) { $taken = $true }
-    if (-not $taken -and (Get-ADUser -Filter "UserPrincipalName -eq '$candidateUpn'" -ErrorAction SilentlyContinue)) { $taken = $true }
-    if (-not $taken) {
-        try { Get-ADObject -Identity "CN=$cn,$TargetOU" -ErrorAction Stop | Out-Null; $taken = $true }
-        catch { $taken = $false }
-    }
-
-    if (-not $taken) {
-        $SamAccountName = $candidate
-        $Name = $candidateName
-        break
-    }
-    if ($suffix -ge 999) { throw "No available username found for $BaseSamAccountName after 999 suffixes." }
-    $suffix++
-}
-
-if ($SamAccountName -ne $BaseSamAccountName) {
-    Write-Warning "$BaseSamAccountName is already taken; this account will use $SamAccountName (namesake)."
-}
-
-$UPN = "$SamAccountName@$UPNSuffix"
-$EmployeeNumber = $normalizedId
 
 # ---------------------------------------------------------------------------
-# 4. Show the plan and require an explicit confirmation
-# ---------------------------------------------------------------------------
-Write-Host ""
-Write-Host "--- Planned changes ---" -ForegroundColor Cyan
-Write-Host "  Name             : $Name"
-Write-Host "  Given / Surname  : $($person.GivenName) / $($person.Surname)"
-Write-Host "  J1 ID#           : $($person.IdNumber)  (NameMasterAPPID $($person.NameMasterAppID))"
-Write-Host "  Personal email   : $(if ($person.PersonalEmail) { $person.PersonalEmail } else { '<none>' })"
-Write-Host "  Mobile           : $(if ($person.MobilePhone) { $person.MobilePhone } else { '<none>' })"
-Write-Host "  Username         : $SamAccountName"
-Write-Host "  UPN / email      : $UPN"
-Write-Host "  OU               : $TargetOU"
-Write-Host "  Department       : $Department"
-Write-Host "  Groups           : $($Groups -join ', ')"
-Write-Host "  employeeID       : $($person.IdNumber)"
-Write-Host "  employeeNumber   : $EmployeeNumber"
-Write-Host "  Enabled          : yes, must change password at first logon"
-Write-Host "  Then             : delta sync -> 02 -> 03 -> 04$(if ($SkipPipeline) { ' (SKIPPED)' } else { '' })"
-Write-Host ""
-
-if (-not $WhatIfPreference) {
-    $answer = Read-Host "Type YES to create this account"
-    if ($answer -cne 'YES') {
-        Write-Host "Aborted by operator. Nothing was changed." -ForegroundColor Yellow
-        try { Stop-Transcript } catch {}
-        return
-    }
-}
-
-# ---------------------------------------------------------------------------
-# 5. Create the account
+# Resume: creation already happened, so only the sync and 02/03/04 remain.
 # ---------------------------------------------------------------------------
 $created = $false
-try {
-    if ($PSCmdlet.ShouldProcess($SamAccountName, "Create AD account in $TargetOU")) {
-        $userParams = @{
-            GivenName             = $person.GivenName
-            Surname               = $person.Surname
-            Name                  = $Name
-            DisplayName           = $BaseName
-            SamAccountName        = $SamAccountName
-            UserPrincipalName     = $UPN
-            EmailAddress          = $UPN
-            EmployeeID            = $person.IdNumber
-            Department            = $Department
-            Company               = 'Oklahoma Wesleyan University'
-            Country               = 'US'
-            Path                  = $TargetOU
-            Enabled               = $true
-            ChangePasswordAtLogon = $true
-            AccountPassword       = (ConvertTo-SecureString $InitialPassword -AsPlainText -Force)
-        }
+if ($Resume) {
+    $resumeUser = $idMatches[0]
+    $SamAccountName = $resumeUser.SamAccountName
+    $UPN            = $resumeUser.UserPrincipalName
+    $Name           = "$($person.GivenName) $($person.Surname)"
+    $EmployeeNumber = $normalizedId
+    $created        = $true
 
-        New-ADUser @userParams
-
-        $customAttributes = @{}
-        if (-not [string]::IsNullOrWhiteSpace($person.PersonalEmail)) {
-            $customAttributes['extensionAttribute1'] = $person.PersonalEmail
-        }
-        if (-not [string]::IsNullOrWhiteSpace($person.MobilePhone)) {
-            $customAttributes['extensionAttribute2'] = $person.MobilePhone
-        }
-        $customAttributes['employeeNumber'] = $EmployeeNumber
-        Set-ADUser -Identity $SamAccountName -Replace $customAttributes
-
-        foreach ($group in $Groups) {
-            Add-ADGroupMember -Identity $group -Members $SamAccountName
-        }
-
-        Write-Host "Created $SamAccountName ($UPN) in $TargetOU" -ForegroundColor Green
-        Write-Host "Attributes: $($customAttributes.Keys -join ', ')" -ForegroundColor Green
-        Write-Host "Groups: $($Groups -join ', ')" -ForegroundColor Green
-        $created = $true
+    $currentOU = $resumeUser.DistinguishedName -replace '^[^,]+,', ''
+    Write-Host ""
+    Write-Host "Resume: skipping creation, using the existing account." -ForegroundColor Yellow
+    Write-Host "  Username : $SamAccountName"
+    Write-Host "  UPN      : $UPN"
+    Write-Host "  OU       : $currentOU"
+    Write-Host "  Enabled  : $($resumeUser.Enabled)"
+    Write-Host "  Groups   : $($Groups -join ', ')"
+    if ($currentOU -ne $TargetOU) {
+        Write-Warning "Account is not in $TargetOU. This script does not move it."
     }
-    else {
-        Write-Host "WhatIf: would have created $SamAccountName ($UPN) in $TargetOU." -ForegroundColor Yellow
+    if (-not $resumeUser.Enabled) {
+        Write-Warning "Account is disabled. This script does not enable it."
+    }
+
+    if (-not $WhatIfPreference) {
+        $answer = Read-Host "Type YES to run the Entra sync and 02/03/04 for this account"
+        if ($answer -cne 'YES') {
+            Write-Host "Aborted by operator. Nothing was changed." -ForegroundColor Yellow
+            try { Stop-Transcript } catch {}
+            return
+        }
     }
 }
-catch {
-    Write-Host "Account creation FAILED for $SamAccountName - $($_.Exception.Message)" -ForegroundColor Red
-    try {
-        Send-MailMessage -To 'support@okwu.edu' -From 'accounts@okwu.edu' `
-            -Subject "Alumni 30Grace creation failed - $SamAccountName" `
-            -Body "Failed to create $Name ($SamAccountName, ID# $IdNumber).`n`nError: $($_.Exception.Message)" `
-            -SmtpServer $SmtpServer
+
+if (-not $Resume) {
+    # ---------------------------------------------------------------------------
+    # 3. Resolve the username (namesakes get a numbered suffix)
+    # ---------------------------------------------------------------------------
+    $BaseSamAccountName = Get-BaseSamAccountName -GivenName $person.GivenName -Surname $person.Surname
+    $BaseName           = "$($person.GivenName) $($person.Surname)"
+    $SamAccountName     = $BaseSamAccountName
+    $Name               = $BaseName
+    $suffix             = 0
+
+    while ($true) {
+        $candidate = Get-SamAccountNameCandidate -BaseSamAccountName $BaseSamAccountName -Suffix $suffix
+        $candidateUpn = "$candidate@$UPNSuffix"
+        $candidateName = if ($suffix -gt 0) { "$BaseName $suffix" } else { $BaseName }
+        $cn = $candidateName -replace '([\\,+"<>;=])', '\$1'
+
+        $taken = $false
+        if (Get-ADUser -Filter "SamAccountName -eq '$candidate'" -ErrorAction SilentlyContinue) { $taken = $true }
+        if (-not $taken -and (Get-ADUser -Filter "UserPrincipalName -eq '$candidateUpn'" -ErrorAction SilentlyContinue)) { $taken = $true }
+        if (-not $taken) {
+            try { Get-ADObject -Identity "CN=$cn,$TargetOU" -ErrorAction Stop | Out-Null; $taken = $true }
+            catch { $taken = $false }
+        }
+
+        if (-not $taken) {
+            $SamAccountName = $candidate
+            $Name = $candidateName
+            break
+        }
+        if ($suffix -ge 999) { throw "No available username found for $BaseSamAccountName after 999 suffixes." }
+        $suffix++
     }
-    catch { Write-Warning "Could not email support: $($_.Exception.Message)" }
-    try { Stop-Transcript } catch {}
-    exit 1
+
+    if ($SamAccountName -ne $BaseSamAccountName) {
+        Write-Warning "$BaseSamAccountName is already taken; this account will use $SamAccountName (namesake)."
+    }
+
+    $UPN = "$SamAccountName@$UPNSuffix"
+    $EmployeeNumber = $normalizedId
+
+    # ---------------------------------------------------------------------------
+}
+
+if (-not $Resume) {
+    # 4. Show the plan and require an explicit confirmation
+    # ---------------------------------------------------------------------------
+    Write-Host ""
+    Write-Host "--- Planned changes ---" -ForegroundColor Cyan
+    Write-Host "  Name             : $Name"
+    Write-Host "  Given / Surname  : $($person.GivenName) / $($person.Surname)"
+    Write-Host "  J1 ID#           : $($person.IdNumber)  (NameMasterAPPID $($person.NameMasterAppID))"
+    Write-Host "  Personal email   : $(if ($person.PersonalEmail) { $person.PersonalEmail } else { '<none>' })"
+    Write-Host "  Mobile           : $(if ($person.MobilePhone) { $person.MobilePhone } else { '<none>' })"
+    Write-Host "  Username         : $SamAccountName"
+    Write-Host "  UPN / email      : $UPN"
+    Write-Host "  OU               : $TargetOU"
+    Write-Host "  Department       : $Department"
+    Write-Host "  Groups           : $($Groups -join ', ')"
+    Write-Host "  employeeID       : $($person.IdNumber)"
+    Write-Host "  employeeNumber   : $EmployeeNumber"
+    Write-Host "  Enabled          : yes, must change password at first logon"
+    Write-Host "  Then             : delta sync -> 02 -> 03 -> 04$(if ($SkipPipeline) { ' (SKIPPED)' } else { '' })"
+    Write-Host ""
+
+    if (-not $WhatIfPreference) {
+        $answer = Read-Host "Type YES to create this account"
+        if ($answer -cne 'YES') {
+            Write-Host "Aborted by operator. Nothing was changed." -ForegroundColor Yellow
+            try { Stop-Transcript } catch {}
+            return
+        }
+    }
+
+    # ---------------------------------------------------------------------------
+}
+
+if (-not $Resume) {
+    # 5. Create the account
+    # ---------------------------------------------------------------------------
+    $created = $false
+    try {
+        if ($PSCmdlet.ShouldProcess($SamAccountName, "Create AD account in $TargetOU")) {
+            $userParams = @{
+                GivenName             = $person.GivenName
+                Surname               = $person.Surname
+                Name                  = $Name
+                DisplayName           = $BaseName
+                SamAccountName        = $SamAccountName
+                UserPrincipalName     = $UPN
+                EmailAddress          = $UPN
+                EmployeeID            = $person.IdNumber
+                Department            = $Department
+                Company               = 'Oklahoma Wesleyan University'
+                Country               = 'US'
+                Path                  = $TargetOU
+                Enabled               = $true
+                ChangePasswordAtLogon = $true
+                AccountPassword       = (ConvertTo-SecureString $InitialPassword -AsPlainText -Force)
+            }
+
+            New-ADUser @userParams
+
+            $customAttributes = @{}
+            if (-not [string]::IsNullOrWhiteSpace($person.PersonalEmail)) {
+                $customAttributes['extensionAttribute1'] = $person.PersonalEmail
+            }
+            if (-not [string]::IsNullOrWhiteSpace($person.MobilePhone)) {
+                $customAttributes['extensionAttribute2'] = $person.MobilePhone
+            }
+            $customAttributes['employeeNumber'] = $EmployeeNumber
+            Set-ADUser -Identity $SamAccountName -Replace $customAttributes
+
+            foreach ($group in $Groups) {
+                Add-ADGroupMember -Identity $group -Members $SamAccountName
+            }
+
+            Write-Host "Created $SamAccountName ($UPN) in $TargetOU" -ForegroundColor Green
+            Write-Host "Attributes: $($customAttributes.Keys -join ', ')" -ForegroundColor Green
+            Write-Host "Groups: $($Groups -join ', ')" -ForegroundColor Green
+            $created = $true
+        }
+        else {
+            Write-Host "WhatIf: would have created $SamAccountName ($UPN) in $TargetOU." -ForegroundColor Yellow
+        }
+    }
+    catch {
+        Write-Host "Account creation FAILED for $SamAccountName - $($_.Exception.Message)" -ForegroundColor Red
+        try {
+            Send-MailMessage -To 'support@okwu.edu' -From 'accounts@okwu.edu' `
+                -Subject "Alumni 30Grace creation failed - $SamAccountName" `
+                -Body "Failed to create $Name ($SamAccountName, ID# $IdNumber).`n`nError: $($_.Exception.Message)" `
+                -SmtpServer $SmtpServer
+        }
+        catch { Write-Warning "Could not email support: $($_.Exception.Message)" }
+        try { Stop-Transcript } catch {}
+        exit 1
+    }
+
+}
+else {
+    $created = $true
 }
 
 if ($WhatIfPreference -or -not $created) {
@@ -510,6 +622,7 @@ catch {
 
 # Wait up to 15 minutes for the new user to appear in Entra before 03 runs.
 Write-Host "Waiting for AAD Connect to provision $UPN in Entra..." -ForegroundColor Cyan
+$graphConnected = $false
 try {
     Import-Module Microsoft.Graph.Authentication -RequiredVersion 2.33.0 -Force -ErrorAction Stop
 
@@ -529,6 +642,7 @@ try {
     }
     else {
         Connect-MgGraph -ClientId $pollClientId -TenantId $pollTenantId -CertificateThumbprint $pollThumbprint -NoWelcome -ContextScope Process -ErrorAction Stop | Out-Null
+        $graphConnected = $true
 
         $deadline = (Get-Date).AddMinutes(15)
         $seen = $false
@@ -556,8 +670,12 @@ catch {
     Write-Warning "Entra sync-wait failed ($($_.Exception.Message)); continuing anyway."
 }
 finally {
-    if ((Get-Module Microsoft.Graph.Authentication) -and (Get-Command Disconnect-MgGraph -ErrorAction SilentlyContinue)) {
-        Disconnect-MgGraph | Out-Null
+    # Only sign out if a session was actually established. Calling
+    # Disconnect-MgGraph without one throws, and with ErrorActionPreference=Stop
+    # that used to abort the script before 02/03/04 ran.
+    if ($graphConnected -and (Get-Command Disconnect-MgGraph -ErrorAction SilentlyContinue)) {
+        try { Disconnect-MgGraph -ErrorAction Stop | Out-Null }
+        catch { Write-Verbose "Disconnect-MgGraph: $($_.Exception.Message)" }
     }
 }
 
