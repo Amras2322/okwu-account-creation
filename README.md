@@ -99,7 +99,15 @@ Run on `adsync` in an elevated session:
 .\Alumni30Grace.ps1 -IdNumber 190699
 ```
 
-It looks the person up in `J1PRD` by ID#, **hard stops** if AD already has an account for that `employeeID`/`employeeNumber` (that is a returning student - use `05`), prints the full plan, and requires a typed `YES`. It then creates the account in `OU=Alumni 30Grace,DC=okwu,DC=edu` with `Department=Alumni`, `StudentGroup` and `StudentWireless` - the baseline every current 30Grace member shares - and hands off to `02 -> 03 -> 04` exactly like the pipeline. Missing personal email or mobile is a warning, not a stop: MFA is self-registered through SSPR.
+It looks the person up in `J1PRD` by ID#, **hard stops** if AD already has an account for that `employeeID`/`employeeNumber` (that is a returning student - use `05`), prints the full plan, and requires a typed `YES`.
+
+If the account was created but the run died before `02/03/04` (for example the Entra sync or the Graph certificate failed), finish it with `-Resume` - it skips creation and re-runs only the sync and pipeline:
+
+```powershell
+.\Alumni30Grace.ps1 -IdNumber 7347 -Resume
+```
+
+**Run it elevated.** `Start-ADSyncSyncCycle` fails with `80070005` and the Graph certificate fails with `Keyset does not exist` unless the session has the Administrators group in its token; both work from an elevated session on `adsync`. It then creates the account in `OU=Alumni 30Grace,DC=okwu,DC=edu` with `Department=Alumni`, `StudentGroup` and `StudentWireless` - the baseline every current 30Grace member shares - and hands off to `02 -> 03 -> 04` exactly like the pipeline. Missing personal email or mobile is a warning, not a stop: MFA is self-registered through SSPR.
 
 `04` provisions these users normally: its alumni block only matches `OU=Alumni-WebAccessOnly,OU=Alumni`, and 30Grace is a top-level OU. When J1 has no personal email on record (the only contact is the new OKWU address, `INSTITUTION_EMAIL='Y'`), `04` now skips the welcome email instead of throwing after the SQL inserts succeed.
 
