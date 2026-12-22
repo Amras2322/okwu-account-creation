@@ -6,7 +6,9 @@
         1. Looks up the existing account by employeeID (both zero-padded
            and unpadded forms). If it matches 2+ AD accounts the row is
            skipped and counted - resolve the duplicate manually. Falls
-           back to SamAccountName (Given.Surname) when no ID match exists.
+           back to SamAccountName (Given.Surname, reduced to the first token
+           of each name when it would exceed AD's 20-character limit) when no
+           ID match exists.
            Missing accounts are reported to support@okwu.edu and skipped.
         2. Enables the account if it is disabled (passwords are never touched;
            students recover access through the MyOKWU forgot-password flow).
@@ -58,6 +60,77 @@ $managedGroups = @(
     "StudentGroup"
 )
 
+# --- Username length and compound names -----------------------------------------
+# A username is FirstName.Surname. AD's sAMAccountName is limited to 20
+# characters, which "Christian.SanchezPhillips" (25) cannot fit, and feeds also
+# carry compound names ("Mary Ann", "Sanchez Phillips", "Smith-Jones"). When
+# FirstName.Surname is too long, fall back to the first token of each name
+# ("Mary.Sanchez") so the username still reads First.Last instead of being cut
+# mid-word. Kept identical in 01-CreateStudentAccounts.ps1,
+# 04-ProvisionJenzabar.ps1 and 05-ReAdmitAccounts.ps1.
+$SamAccountNameMaxLength = 20
+
+# One name as it can appear in a username. Only characters a UPN may carry are
+# kept (letters, digits, dot, dash, underscore, apostrophe): a space or a
+# character such as , ; : | = < > " / \ makes New-ADUser fail even when the
+# name is short enough. "Mary Ann" -> "MaryAnn", "St. John" -> "St.John",
+# "O'Brien" and "Smith-Jones" are left alone. With -FirstTokenOnly, a compound
+# name is cut to its first word ("Mary Ann" -> "Mary", "Smith-Jones" ->
+# "Smith").
+function Get-NamePart {
+    param(
+        [string]$Name,
+        [switch]$FirstTokenOnly
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
+    $value = $Name.Trim()
+    if ($FirstTokenOnly) {
+        $value = @($value -split '[\s\-]+' | Where-Object { $_ })[0]
+    }
+    $value = ($value -replace "[^\p{L}\p{N}._'-]", '')
+    return $value.Trim('.')
+}
+
+# The username this student gets under the convention: FirstName.Surname when
+# it fits, otherwise the first first name and the first last name
+# ("Christian Sanchez Phillips" -> Christian.Sanchez), always at most
+# $SamAccountNameMaxLength characters.
+function Get-BaseSamAccountName {
+    param([string]$GivenName, [string]$Surname)
+
+    $given = Get-NamePart $GivenName
+    $family = Get-NamePart $Surname
+
+    $fullName = "$given.$family"
+    if ($fullName.Length -le $SamAccountNameMaxLength) { return $fullName }
+
+    $reduced = "$(Get-NamePart $GivenName -FirstTokenOnly).$(Get-NamePart $Surname -FirstTokenOnly)"
+    if ($reduced.Length -le $SamAccountNameMaxLength) { return $reduced }
+
+    return $reduced.Substring(0, $SamAccountNameMaxLength).Trim('.')
+}
+
+# Numbered namesake suffix that stays inside the limit: the stem gives up
+# exactly the room the digits need, so "Christian.SanchezPhillips" + 1 becomes
+# "Christian.SanchezPh1" instead of an invalid 26-character name.
+function Get-SamAccountNameCandidate {
+    param(
+        [string]$BaseSamAccountName,
+        [int]$Suffix = 0
+    )
+
+    $suffixText = if ($Suffix -gt 0) { "$Suffix" } else { '' }
+    $room = $SamAccountNameMaxLength - $suffixText.Length
+    $stem = if ($BaseSamAccountName.Length -gt $room) {
+        $BaseSamAccountName.Substring(0, $room)
+    }
+    else {
+        $BaseSamAccountName
+    }
+    return "$($stem.TrimEnd('.'))$suffixText"
+}
+
 $missingCount   = 0
 $movedCount     = 0
 $attrCount      = 0
@@ -70,7 +143,10 @@ $stageFailures  = @()
 foreach ($User in $ADUsers) {
     try {
 
-        $SamAccountName = "$($User.givenName).$($User.SurName)"
+        # Same convention as 01-CreateStudentAccounts.ps1, including the
+        # 20-character reduction for long/compound names. The employeeID lookup
+        # above is what normally finds the account.
+        $SamAccountName = Get-BaseSamAccountName -GivenName $User.givenName -Surname $User.SurName
         $Name = "$($User.GivenName) $($User.Surname)"
 
         Write-Host "[******************************************************************************]"

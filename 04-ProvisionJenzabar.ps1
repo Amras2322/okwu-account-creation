@@ -3,6 +3,77 @@
     [string]$CsvPath = "C:\Account_Creation\NewStudentsAccounts-auto.csv"
 )
 
+# --- Username length and compound names -----------------------------------------
+# A username is FirstName.Surname. AD's sAMAccountName is limited to 20
+# characters, which "Christian.SanchezPhillips" (25) cannot fit, and feeds also
+# carry compound names ("Mary Ann", "Sanchez Phillips", "Smith-Jones"). When
+# FirstName.Surname is too long, fall back to the first token of each name
+# ("Mary.Sanchez") so the username still reads First.Last instead of being cut
+# mid-word. Kept identical in 01-CreateStudentAccounts.ps1,
+# 04-ProvisionJenzabar.ps1 and 05-ReAdmitAccounts.ps1.
+$SamAccountNameMaxLength = 20
+
+# One name as it can appear in a username. Only characters a UPN may carry are
+# kept (letters, digits, dot, dash, underscore, apostrophe): a space or a
+# character such as , ; : | = < > " / \ makes New-ADUser fail even when the
+# name is short enough. "Mary Ann" -> "MaryAnn", "St. John" -> "St.John",
+# "O'Brien" and "Smith-Jones" are left alone. With -FirstTokenOnly, a compound
+# name is cut to its first word ("Mary Ann" -> "Mary", "Smith-Jones" ->
+# "Smith").
+function Get-NamePart {
+    param(
+        [string]$Name,
+        [switch]$FirstTokenOnly
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
+    $value = $Name.Trim()
+    if ($FirstTokenOnly) {
+        $value = @($value -split '[\s\-]+' | Where-Object { $_ })[0]
+    }
+    $value = ($value -replace "[^\p{L}\p{N}._'-]", '')
+    return $value.Trim('.')
+}
+
+# The username this student gets under the convention: FirstName.Surname when
+# it fits, otherwise the first first name and the first last name
+# ("Christian Sanchez Phillips" -> Christian.Sanchez), always at most
+# $SamAccountNameMaxLength characters.
+function Get-BaseSamAccountName {
+    param([string]$GivenName, [string]$Surname)
+
+    $given = Get-NamePart $GivenName
+    $family = Get-NamePart $Surname
+
+    $fullName = "$given.$family"
+    if ($fullName.Length -le $SamAccountNameMaxLength) { return $fullName }
+
+    $reduced = "$(Get-NamePart $GivenName -FirstTokenOnly).$(Get-NamePart $Surname -FirstTokenOnly)"
+    if ($reduced.Length -le $SamAccountNameMaxLength) { return $reduced }
+
+    return $reduced.Substring(0, $SamAccountNameMaxLength).Trim('.')
+}
+
+# Numbered namesake suffix that stays inside the limit: the stem gives up
+# exactly the room the digits need, so "Christian.SanchezPhillips" + 1 becomes
+# "Christian.SanchezPh1" instead of an invalid 26-character name.
+function Get-SamAccountNameCandidate {
+    param(
+        [string]$BaseSamAccountName,
+        [int]$Suffix = 0
+    )
+
+    $suffixText = if ($Suffix -gt 0) { "$Suffix" } else { '' }
+    $room = $SamAccountNameMaxLength - $suffixText.Length
+    $stem = if ($BaseSamAccountName.Length -gt $room) {
+        $BaseSamAccountName.Substring(0, $room)
+    }
+    else {
+        $BaseSamAccountName
+    }
+    return "$($stem.TrimEnd('.'))$suffixText"
+}
+
 Import-Module PSFramework
 
 Import-Module SqlServer
@@ -33,7 +104,10 @@ ForEach ($user in $users) {
     $Surname = $user.Surname
     $emailaddress = $user.PersonalEmail
     $Id_num = $user.employeeID
-    $CSVUsername = "$GivenName.$Surname"
+    # Same convention as 01-CreateStudentAccounts.ps1, including the 20-character
+    # reduction for long/compound names, so the report names the username the
+    # student actually got.
+    $CSVUsername = Get-BaseSamAccountName -GivenName $GivenName -Surname $Surname
     $NameMasterAppID = $user.NameMasterAPPID
 
     # Get-date for creation timestamp
@@ -42,13 +116,18 @@ ForEach ($user in $users) {
     $timeMOD = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 
     # Cross reference Active Directory to make sure the account is created.
-    # Match on employeeID first (unpadded from the CSV plus the legacy
-    # zero-padded form) so differing name spellings cannot hide a match;
+    # Match on employeeID first so differing name spellings cannot hide a match;
     # fall back to the name+ID filter when no ID match exists.
-    $Id_pad = if ("$Id_num" -match '^\d+$') { '{0:D9}' -f [int]$Id_num } else { $null }
+    #
+    # The feeds pad employeeID differently: 01 writes the value it was given
+    # verbatim, while the Jenzabar feed may send either form. Search the
+    # zero-stripped and the 9-digit padded form so padding cannot hide an
+    # account that does exist.
+    $Id_stripped = "$Id_num".Trim() -replace '^0+', ''
+    $Id_pad = if ($Id_stripped -match '^\d+$') { '{0:D9}' -f [int]$Id_stripped } else { $null }
     $adlook = @()
-    if ("$Id_num" -match '^\d+$') {
-        $adlook = @(Get-ADUser -Filter "EmployeeID -eq '$Id_num' -or EmployeeID -eq '$Id_pad'" -Properties *)
+    if ($Id_stripped -match '^\d+$') {
+        $adlook = @(Get-ADUser -Filter "EmployeeID -eq '$Id_stripped' -or EmployeeID -eq '$Id_pad'" -Properties *)
     }
     if ($adlook.Count -eq 0) {
         $adlook = @(Get-ADUser -Filter "GivenName -eq '$GivenName' -and Surname -eq '$Surname' -and EmployeeID -eq '$Id_num'" -Properties *)
