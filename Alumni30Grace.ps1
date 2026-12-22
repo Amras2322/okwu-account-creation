@@ -72,7 +72,7 @@ $LogDir = 'C:\Account_Creation\Logs'
 if (-not (Test-Path -LiteralPath $LogDir)) {
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 }
-$time = Get-Date -Format MMddyyyyHHmm
+$time = Get-Date -Format MMddyyyyHHmmss
 Start-Transcript -Path "$LogDir\Alumni30Grace_${IdNumber}_$time.log" -NoClobber -IncludeInvocationHeader -WhatIf:$false
 
 $serverName   = 'jzowo-sql1.owo.jaas'
@@ -233,17 +233,19 @@ OUTER APPLY (
 WHERE nm.ID_NUM IN ($idList)
 "@
 
-    # Same call as 04-ProvisionJenzabar.ps1. -EncryptConnection is omitted: it is
-    # deprecated in SqlServer v22, which encrypts by default anyway.
+    # Deliberately the minimal parameter set that works on adsync. 04 passes
+    # -QueryTimeout 0 -SuppressProviderContextWarning -OutputSqlErrors $true as
+    # well, but on SqlServer 22.3.0 that combination throws
+    # "Could not load file or assembly 'Azure.Core, Version=1.35.0.0'" even
+    # though the same query without them succeeds. Nothing here needs them.
     try {
         Import-Module SqlServer -ErrorAction Stop
         $rows = @(Invoke-Sqlcmd -Query $query -ServerInstance $serverName -Database $databaseName `
-                -QueryTimeout 0 -SuppressProviderContextWarning -OutputSqlErrors $true `
                 -TrustServerCertificate -ErrorAction Stop)
     }
     catch {
-        Write-Warning "Invoke-Sqlcmd is unavailable ($($_.Exception.Message))."
-        Write-Warning "Falling back to System.Data.SqlClient. 04-ProvisionJenzabar.ps1 uses the same SqlServer module and will fail the same way."
+        Write-Warning "Invoke-Sqlcmd failed ($($_.Exception.Message))."
+        Write-Warning "Falling back to System.Data.SqlClient for this query only."
         $rows = @(Invoke-J1QueryDirect -Query $query)
     }
 

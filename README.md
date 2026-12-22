@@ -103,7 +103,7 @@ It looks the person up in `J1PRD` by ID#, **hard stops** if AD already has an ac
 
 `04` provisions these users normally: its alumni block only matches `OU=Alumni-WebAccessOnly,OU=Alumni`, and 30Grace is a top-level OU.
 
-The J1 lookup uses `Invoke-Sqlcmd` like `04-ProvisionJenzabar.ps1`. On `adsync` the installed SqlServer module (22.3.0) currently throws `FileNotFoundException: Azure.Core, Version=1.35.0.0`, so the script falls back to `System.Data.SqlClient` with a warning. If you see that warning, `04` is exposed to the same module failure - repair the module rather than relying on the fallback.
+The J1 lookup uses `Invoke-Sqlcmd` with the minimal parameter set (`-Query`, `-ServerInstance`, `-Database`, `-TrustServerCertificate`). On `adsync`, adding `-QueryTimeout 0 -SuppressProviderContextWarning -OutputSqlErrors $true` to SqlServer 22.3.0 throws `FileNotFoundException: Azure.Core, Version=1.35.0.0`, so this script does not use them. If `Invoke-Sqlcmd` still fails it falls back to `System.Data.SqlClient` for that one query and says so.
 
 ### Verifying the J1 query
 
