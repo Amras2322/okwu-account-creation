@@ -103,6 +103,8 @@ It looks the person up in `J1PRD` by ID#, **hard stops** if AD already has an ac
 
 `04` provisions these users normally: its alumni block only matches `OU=Alumni-WebAccessOnly,OU=Alumni`, and 30Grace is a top-level OU.
 
+The J1 lookup uses `Invoke-Sqlcmd` like `04-ProvisionJenzabar.ps1`. On `adsync` the installed SqlServer module (22.3.0) currently throws `FileNotFoundException: Azure.Core, Version=1.35.0.0`, so the script falls back to `System.Data.SqlClient` with a warning. If you see that warning, `04` is exposed to the same module failure - repair the module rather than relying on the fallback.
+
 ### Verifying the J1 query
 
 The `Get-J1User` query in `Alumni30Grace.ps1` is the only unverified piece - `jzowo-sql1.owo.jaas:1433` is not reachable from every workstation. Run this read-only probe on `adsync` and correct the query if the column names differ:
