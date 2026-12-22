@@ -155,17 +155,39 @@ function Get-EmployeeIdForms {
 }
 
 # ---------------------------------------------------------------------------
-# J1 LOOKUP  <<< the only unverified part of this script >>>
+# J1 LOOKUP  <<< partially unverified >>>
 #
-# The column names below are a best guess for J1PRD. Verify them with the
-# read-only probe in the README before the first real run, or pass -CsvPath.
-# AlternateContactMethod is the one table 04 already writes, so its columns
-# (ID_NUM, AlternateContact, AlternateContactTypeDefAppID, namemasterappid)
-# are known-good. NAME_MASTER / TELEPHONE / EMAIL_ADDRESS column names are not.
+# Known-good (04-ProvisionJenzabar.ps1 writes them): AlternateContactMethod
+# columns ID_NUM, AlternateContact, AlternateContactTypeDefAppID.
+# NAME_MASTER (ID_NUM, NAME_MASTER_APPID, FIRST_NAME, LAST_NAME) is a strong
+# assumption and resolves in J1PRD. TELEPHONE does NOT exist - the phone lookup
+# below is a placeholder until the schema probe identifies the real table.
 # ---------------------------------------------------------------------------
-# Fallback used only when the SqlServer module cannot load (adsync's
-# SqlServer 22.3.0 throws FileNotFoundException for Azure.Core). Same query,
-# same database, no module dependency.
+
+# Runs one read-only query. Tries Invoke-Sqlcmd first (the module the other
+# scripts use) and falls back to System.Data.SqlClient, which needs no module.
+# On adsync, Invoke-Sqlcmd throws FileNotFoundException for Azure.Core when
+# called from inside a script, even though the identical call succeeds at the
+# prompt, so the fallback is the path that actually runs.
+function Invoke-J1Query {
+    param([string]$Query)
+
+    try {
+        Import-Module SqlServer -ErrorAction SilentlyContinue
+        $rows = @(Invoke-Sqlcmd -Query $Query -ServerInstance $serverName -Database $databaseName `
+                -TrustServerCertificate -ErrorAction SilentlyContinue)
+        if ($rows.Count -gt 0) { return $rows }
+        # Zero rows is ambiguous: no match, or Invoke-Sqlcmd failed quietly.
+        # Re-run directly - a genuine no-match still comes back empty.
+        Write-Verbose "Invoke-Sqlcmd returned nothing; retrying via System.Data.SqlClient."
+    }
+    catch {
+        Write-Verbose "Invoke-Sqlcmd failed ($($_.Exception.Message)); using System.Data.SqlClient."
+    }
+
+    return @(Invoke-J1QueryDirect -Query $Query)
+}
+
 function Invoke-J1QueryDirect {
     param([string]$Query)
 
@@ -182,19 +204,39 @@ function Invoke-J1QueryDirect {
         [void]$adapter.Fill($table)
 
         return @($table.Rows | ForEach-Object {
-                [PSCustomObject]@{
-                    IdNumber        = [string]$_.IdNumber
-                    NameMasterAppID = [string]$_.NameMasterAppID
-                    GivenName       = [string]$_.GivenName
-                    Surname         = [string]$_.Surname
-                    PersonalEmail   = [string]$_.PersonalEmail
-                    MobilePhone     = [string]$_.MobilePhone
+                $values = @{}
+                foreach ($column in $table.Columns) {
+                    $values[$column.ColumnName] = [string]$_[($column.ColumnName)]
                 }
+                [PSCustomObject]$values
             })
     }
     finally {
         $connection.Dispose()
     }
+}
+
+# Best effort. TELEPHONE is a placeholder table name; a failure here only
+# means no mobile method is seeded, and the caller warns about it.
+function Get-J1MobilePhone {
+    param([string]$IdList)
+
+    $query = @"
+SELECT TOP 1 t.PHONE_NUMBER AS MobilePhone
+FROM TELEPHONE t
+WHERE t.ID_NUM IN ($IdList)
+  AND t.PHONE_TYPE IN ('CELL', 'MOBILE', 'C')
+ORDER BY t.PRIMARY_FLAG DESC, t.PHONE_NUMBER
+"@
+
+    try {
+        $rows = @(Invoke-J1Query -Query $query)
+        if ($rows.Count -gt 0) { return ([string]$rows[0].MobilePhone).Trim() }
+    }
+    catch {
+        Write-Verbose "J1 phone lookup failed: $($_.Exception.Message)"
+    }
+    return ''
 }
 
 function Get-J1User {
@@ -212,8 +254,7 @@ SELECT
     nm.NAME_MASTER_APPID AS NameMasterAppID,
     nm.FIRST_NAME        AS GivenName,
     nm.LAST_NAME         AS Surname,
-    em.AlternateContact  AS PersonalEmail,
-    tel.PHONE_NUMBER     AS MobilePhone
+    em.AlternateContact  AS PersonalEmail
 FROM NAME_MASTER nm
 OUTER APPLY (
     SELECT TOP 1 a.AlternateContact
@@ -223,33 +264,29 @@ OUTER APPLY (
       AND a.AlternateContact LIKE '%@%'
     ORDER BY a.NOTIFICATION_ENABLED DESC, a.AlternateContact
 ) em
-OUTER APPLY (
-    SELECT TOP 1 t.PHONE_NUMBER
-    FROM TELEPHONE t
-    WHERE t.ID_NUM = nm.ID_NUM
-      AND t.PHONE_TYPE IN ('CELL', 'MOBILE', 'C')
-    ORDER BY t.PRIMARY_FLAG DESC, t.PHONE_NUMBER
-) tel
 WHERE nm.ID_NUM IN ($idList)
 "@
 
-    # Deliberately the minimal parameter set that works on adsync. 04 passes
-    # -QueryTimeout 0 -SuppressProviderContextWarning -OutputSqlErrors $true as
-    # well, but on SqlServer 22.3.0 that combination throws
-    # "Could not load file or assembly 'Azure.Core, Version=1.35.0.0'" even
-    # though the same query without them succeeds. Nothing here needs them.
-    try {
-        Import-Module SqlServer -ErrorAction Stop
-        $rows = @(Invoke-Sqlcmd -Query $query -ServerInstance $serverName -Database $databaseName `
-                -TrustServerCertificate -ErrorAction Stop)
-    }
-    catch {
-        Write-Warning "Invoke-Sqlcmd failed ($($_.Exception.Message))."
-        Write-Warning "Falling back to System.Data.SqlClient for this query only."
-        $rows = @(Invoke-J1QueryDirect -Query $query)
+    $rows = @(Invoke-J1Query -Query $query)
+
+    $people = @()
+    foreach ($row in $rows) {
+        $people += [PSCustomObject]@{
+            IdNumber        = ([string]$row.IdNumber).Trim()
+            NameMasterAppID = ([string]$row.NameMasterAppID).Trim()
+            GivenName       = ([string]$row.GivenName).Trim()
+            Surname         = ([string]$row.Surname).Trim()
+            PersonalEmail   = ([string]$row.PersonalEmail).Trim()
+            MobilePhone     = ''
+        }
     }
 
-    return $rows
+    if ($people.Count -gt 0) {
+        $mobile = Get-J1MobilePhone -IdList $idList
+        foreach ($person in $people) { $person.MobilePhone = $mobile }
+    }
+
+    return $people
 }
 
 # ---------------------------------------------------------------------------

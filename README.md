@@ -107,22 +107,15 @@ The J1 lookup uses `Invoke-Sqlcmd` with the minimal parameter set (`-Query`, `-S
 
 ### Verifying the J1 query
 
-The `Get-J1User` query in `Alumni30Grace.ps1` is the only unverified piece - `jzowo-sql1.owo.jaas:1433` is not reachable from every workstation. Run this read-only probe on `adsync` and correct the query if the column names differ:
+The `Get-J1User` query in `Alumni30Grace.ps1` is only partly verified. `AlternateContactMethod` and `NAME_MASTER` resolve, but `TELEPHONE` does **not** exist in `J1PRD`, so the phone lookup is a placeholder. Run the read-only probe on `adsync` and paste its output back:
 
 ```powershell
-$testId = '97989'
-Invoke-Sqlcmd -ServerInstance 'jzowo-sql1.owo.jaas' -Database 'J1PRD' -Query @"
-SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE
-FROM INFORMATION_SCHEMA.COLUMNS
-WHERE COLUMN_NAME IN ('ID_NUM','NAME_MASTER_APPID','FIRST_NAME','LAST_NAME',
-                      'EMAIL_ADDRESS','PHONE_NUMBER','PHONE_TYPE','PRIMARY_FLAG')
-ORDER BY TABLE_NAME, ORDINAL_POSITION;"@ | Format-Table -AutoSize
-
-Invoke-Sqlcmd -ServerInstance 'jzowo-sql1.owo.jaas' -Database 'J1PRD' `
-    -Query "SELECT TOP 3 * FROM NAME_MASTER WHERE ID_NUM = '$testId'" | Format-List
+.\Probe-J1Schema.ps1 -IdNumber 7347
 ```
 
-Until the query is confirmed, `-CsvPath` accepts a one-row CSV with the feed headers (`GivenName, Surname, employeeID, PersonalEmail, MobilePhone, NameMasterAPPID`) and skips the J1 lookup entirely.
+It uses `System.Data.SqlClient` directly, because `Invoke-Sqlcmd` throws `FileNotFoundException: Azure.Core, Version=1.35.0.0` when called from inside a script on `adsync` (the same call works at the prompt). It reports the tables that key on `ID_NUM` and carry phone/email columns, the `NAME_MASTER` columns and row, and the `AlternateContactMethod` rows and type distribution.
+
+Until the phone table is confirmed, `-CsvPath` accepts a one-row CSV with the feed headers (`GivenName, Surname, employeeID, PersonalEmail, MobilePhone, NameMasterAPPID`) and skips the J1 lookup entirely.
 
 ## Requirements
 
