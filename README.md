@@ -62,8 +62,9 @@ Separate script for `NewStudentsAccounts-ReAdmit.csv`, not part of the hourly ru
 | `03-ImportEntraMethods.ps1` | Write phone/email authentication methods to Entra ID |
 | `04-ProvisionJenzabar.ps1` | Provision Jenzabar SQL and send the welcome email |
 | `05-ReAdmitAccounts.ps1` | Reactivate returning students and run the pipeline |
+| `Alumni30Grace.ps1` | One-off creator for J1-only alumni who need transcript access |
 
-Usernames in `01`, `04`, and `05` are built by the same three helpers (`Get-NamePart`, `Get-BaseSamAccountName`, `Get-SamAccountNameCandidate`). The block is duplicated in each script on purpose: the scripts are deployed by copying them to `C:\Account_Creation`, so there is no shared module to import. Keep the three copies identical when changing the convention.
+Usernames in `01`, `04`, `05`, and `Alumni30Grace` are built by the same three helpers (`Get-NamePart`, `Get-BaseSamAccountName`, `Get-SamAccountNameCandidate`). The block is duplicated in each script on purpose: the scripts are deployed by copying them to `C:\Account_Creation`, so there is no shared module to import. Keep the four copies identical when changing the convention.
 | `NewStudentsAccounts-auto.csv` | New student feed (not in git) |
 | `NewStudentsAccounts-ReAdmit.csv` | Readmit feed (not in git) |
 | `EntraMethods.csv` | Generated handoff between 02 and 03 |
@@ -86,6 +87,40 @@ Run from `C:\Account_Creation` in an elevated PowerShell session on `adsync`:
 .\03-ImportEntraMethods.ps1 -CsvPath .\EntraMethods.csv          # preview
 .\03-ImportEntraMethods.ps1 -CsvPath .\EntraMethods.csv -Apply   # commit
 ```
+
+### Alumni 30Grace (transcript requests)
+
+A small number of alumni need a transcript but exist only in Jenzabar One - never in AD or Entra. `Alumni30Grace.ps1` is a manual, one-person-at-a-time script for them. It is **not** part of the hourly run.
+
+Run on `adsync` in an elevated session:
+
+```powershell
+.\Alumni30Grace.ps1 -IdNumber 190699 -Reason "TICKET-1234 transcript request" -WhatIf
+.\Alumni30Grace.ps1 -IdNumber 190699 -Reason "TICKET-1234 transcript request"
+```
+
+It looks the person up in `J1PRD` by ID#, **hard stops** if AD already has an account for that `employeeID`/`employeeNumber` (that is a returning student - use `05`), prints the full plan, and requires a typed `YES`. It then creates the account in `OU=Alumni 30Grace,DC=okwu,DC=edu` with `Department=Alumni`, `StudentGroup` and `StudentWireless` - the baseline every current 30Grace member shares - and hands off to `02 -> 03 -> 04` exactly like the pipeline. Missing personal email or mobile is a warning, not a stop: MFA is self-registered through SSPR.
+
+`04` provisions these users normally: its alumni block only matches `OU=Alumni-WebAccessOnly,OU=Alumni`, and 30Grace is a top-level OU.
+
+### Verifying the J1 query
+
+The `Get-J1User` query in `Alumni30Grace.ps1` is the only unverified piece - `jzowo-sql1.owo.jaas:1433` is not reachable from every workstation. Run this read-only probe on `adsync` and correct the query if the column names differ:
+
+```powershell
+$testId = '97989'
+Invoke-Sqlcmd -ServerInstance 'jzowo-sql1.owo.jaas' -Database 'J1PRD' -Query @"
+SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE COLUMN_NAME IN ('ID_NUM','NAME_MASTER_APPID','FIRST_NAME','LAST_NAME',
+                      'EMAIL_ADDRESS','PHONE_NUMBER','PHONE_TYPE','PRIMARY_FLAG')
+ORDER BY TABLE_NAME, ORDINAL_POSITION;"@ | Format-Table -AutoSize
+
+Invoke-Sqlcmd -ServerInstance 'jzowo-sql1.owo.jaas' -Database 'J1PRD' `
+    -Query "SELECT TOP 3 * FROM NAME_MASTER WHERE ID_NUM = '$testId'" | Format-List
+```
+
+Until the query is confirmed, `-CsvPath` accepts a one-row CSV with the feed headers (`GivenName, Surname, employeeID, PersonalEmail, MobilePhone, NameMasterAPPID`) and skips the J1 lookup entirely.
 
 ## Requirements
 
