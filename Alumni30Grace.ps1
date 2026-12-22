@@ -217,22 +217,26 @@ function Invoke-J1QueryDirect {
 }
 
 # Schema confirmed against J1PRD (2026-12):
-#   NAME_MASTER  ID_NUM int, APPID int, FIRST_NAME, LAST_NAME,
-#                EMAIL_ADDRESS varchar(60), MOBILE_PHONE numeric
-#   AlternateContactMethod  ID_NUM, AlternateContact, AlternateContactTypeDefAppID,
+#   NAME_MASTER  ID_NUM int (the Jenzabar "ID #"), APPID int (the row key that
+#                AlternateContactMethod.NameMasterAppID points at), FIRST_NAME,
+#                LAST_NAME, EMAIL_ADDRESS varchar(60), MOBILE_PHONE numeric
+#   AlternateContactMethod  NameMasterAppID, AlternateContact,
+#                AlternateContactTypeDefAppID (-1 = email, 47,687 rows),
 #                INSTITUTION_EMAIL, IsPreferred, NOTIFICATION_ENABLED
-#                (-1 is the email type: 47,687 rows)
 #   OKWU_Phone_View  ID_NUM, phonetype, phone  (fallback when MOBILE_PHONE is empty)
-# TELEPHONE and NAME_MASTER_APPID do not exist; APPID is the int the pipeline
-# writes to AlternateContactMethod.NameMasterAppID.
+# TELEPHONE and NAME_MASTER_APPID do not exist.
+#
+# Two different keys, verified against Michael Huffman (ID_NUM 7347, APPID
+# 135230): a person is looked up by ID_NUM, but the value 04 writes to
+# AlternateContactMethod.NameMasterAppID is APPID. Joining on ID_NUM instead
+# only works when the two numbers happen to collide.
 function Get-J1User {
     param([string]$Id)
 
-    $normalized = Get-NormalizedEmployeeId $Id
-    # ID_NUM is int, so the zero-padded form is unnecessary and would only
-    # force a conversion. $Id is validated as digits-only by the parameter
-    # block, so there is nothing to inject here.
-    $idList = [string][int]$normalized
+    # ID_NUM is int, so use the bare number. Quoted/IN() forms were observed
+    # returning no rows for an ID that = <int> returns, so this is deliberately
+    # a single value comparison.
+    $idValue = [string][int](Get-NormalizedEmployeeId $Id)
 
     $query = @"
 SELECT
@@ -242,7 +246,11 @@ SELECT
     nm.LAST_NAME  AS Surname,
     COALESCE(
         em.AlternateContact,
-        NULLIF(LTRIM(RTRIM(nm.EMAIL_ADDRESS)), '')
+        CASE
+            WHEN nm.EMAIL_ADDRESS NOT LIKE '%@okwu.edu'
+             AND nm.EMAIL_ADDRESS NOT LIKE '%@okwustudents.edu'
+            THEN NULLIF(LTRIM(RTRIM(nm.EMAIL_ADDRESS)), '')
+        END
     ) AS PersonalEmail,
     COALESCE(
         NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), nm.MOBILE_PHONE))), ''),
@@ -252,10 +260,12 @@ FROM NAME_MASTER nm
 OUTER APPLY (
     SELECT TOP 1 a.AlternateContact
     FROM AlternateContactMethod a
-    WHERE a.ID_NUM = nm.ID_NUM
+    WHERE a.NameMasterAppID = nm.APPID
       AND a.AlternateContactTypeDefAppID = -1
       AND a.AlternateContact LIKE '%@%'
       AND ISNULL(a.INSTITUTION_EMAIL, 'N') <> 'Y'
+      AND a.AlternateContact NOT LIKE '%@okwu.edu'
+      AND a.AlternateContact NOT LIKE '%@okwustudents.edu'
     ORDER BY a.IsPreferred DESC, a.NOTIFICATION_ENABLED DESC, a.AlternateContact
 ) em
 OUTER APPLY (
@@ -268,7 +278,7 @@ OUTER APPLY (
                  ELSE 1
              END
 ) ph
-WHERE nm.ID_NUM = $idList
+WHERE nm.ID_NUM = $idValue
 "@
 
     $rows = @(Invoke-J1Query -Query $query)

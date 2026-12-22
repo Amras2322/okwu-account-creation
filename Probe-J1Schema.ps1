@@ -1,10 +1,13 @@
 <#
-    Read-only schema probe for the J1PRD lookup used by Alumni30Grace.ps1.
+    Read-only verification for the J1PRD lookup used by Alumni30Grace.ps1.
 
-    Answers the open questions:
-      * which table/columns hold phone and email for an ID_NUM
-      * whether NAME_MASTER has FIRST_NAME / LAST_NAME / NAME_MASTER_APPID
-      * what AlternateContactMethod actually holds for the ID
+    Confirmed schema (2026-12):
+      NAME_MASTER            ID_NUM (Jenzabar "ID #"), APPID (row key),
+                             FIRST_NAME, LAST_NAME, EMAIL_ADDRESS, MOBILE_PHONE
+      AlternateContactMethod NameMasterAppID -> NAME_MASTER.APPID,
+                             AlternateContact, AlternateContactTypeDefAppID (-1 = email),
+                             INSTITUTION_EMAIL, IsPreferred, NOTIFICATION_ENABLED
+      OKWU_Phone_View        ID_NUM, phonetype, phone
 
     Uses System.Data.SqlClient directly instead of Invoke-Sqlcmd: on adsync,
     Invoke-Sqlcmd throws FileNotFoundException for Azure.Core when called from
@@ -18,6 +21,7 @@
 
 [CmdletBinding()]
 param(
+    # The Jenzabar "ID #" (NAME_MASTER.ID_NUM), not APPID.
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^\d+$')]
     [string]$IdNumber,
@@ -28,12 +32,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Both padding forms, since J1 and AD disagree about leading zeros.
-$normalized = $IdNumber.Trim() -replace '^0+', ''
-$idForms = @($normalized)
-if ($normalized -match '^\d+$') { $idForms += ('{0:D9}' -f [int]$normalized) }
-$idForms = @($idForms | Select-Object -Unique)
-$idList = ($idForms | ForEach-Object { "'$_'" }) -join ','
+# ID_NUM is int. Compare with = <int>; quoted IN() forms have been observed
+# returning no rows for an ID that = <int> returns.
+$idValue = [string][int]($IdNumber.Trim() -replace '^0+', '')
 
 function Invoke-ProbeQuery {
     param([string]$Query)
@@ -90,72 +91,60 @@ function Show-QueryResult {
 }
 
 Write-Host ""
-Write-Host "J1PRD schema probe" -ForegroundColor Green
-Write-Host "  Server : $ServerInstance"
+Write-Host "J1PRD probe" -ForegroundColor Green
+Write-Host "  Server  : $ServerInstance"
 Write-Host "  Database: $Database"
-Write-Host "  ID#    : $IdNumber (searching $($idForms -join ' and '))"
+Write-Host "  ID#     : $IdNumber (ID_NUM = $idValue)"
 
-# 1. Every table that keys on ID_NUM and has a phone- or email-looking column.
-Show-QueryResult -Title 'Tables with ID_NUM that carry phone/email columns' -Query @"
-SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE
-FROM INFORMATION_SCHEMA.COLUMNS c
-JOIN (SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE COLUMN_NAME = 'ID_NUM') t
-  ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
-WHERE c.COLUMN_NAME LIKE '%PHONE%'
-   OR c.COLUMN_NAME LIKE '%EMAIL%'
-ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION;
-"@
-
-# 2. Does NAME_MASTER exist, and with which columns?
-Show-QueryResult -Title 'NAME_MASTER columns' -Query @"
-SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH
-FROM INFORMATION_SCHEMA.COLUMNS
-WHERE TABLE_NAME = 'NAME_MASTER'
-ORDER BY ORDINAL_POSITION;
-"@
-
-# 3. The actual NAME_MASTER row(s) for this ID.
-Show-QueryResult -Title "NAME_MASTER row(s) for $IdNumber" -List -Query @"
-SELECT *
+# 1. The name record, by the ID# Jenzabar shows.
+Show-QueryResult -Title "NAME_MASTER where ID_NUM = $idValue" -List -Query @"
+SELECT APPID, ID_NUM, FIRST_NAME, MIDDLE_NAME, LAST_NAME, EMAIL_ADDRESS, MOBILE_PHONE
 FROM NAME_MASTER
-WHERE ID_NUM IN ($idList);
+WHERE ID_NUM = $idValue;
 "@
 
-# 4. AlternateContactMethod columns (04 writes this table, so it should exist).
-Show-QueryResult -Title 'AlternateContactMethod columns' -Query @"
-SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH
-FROM INFORMATION_SCHEMA.COLUMNS
-WHERE TABLE_NAME = 'AlternateContactMethod'
-ORDER BY ORDINAL_POSITION;
+# 2. The same number as APPID. Different person unless the numbers collide -
+#    this is what makes the two keys easy to confuse.
+Show-QueryResult -Title "NAME_MASTER where APPID = $idValue" -List -Query @"
+SELECT APPID, ID_NUM, FIRST_NAME, MIDDLE_NAME, LAST_NAME, EMAIL_ADDRESS, MOBILE_PHONE
+FROM NAME_MASTER
+WHERE APPID = $idValue;
 "@
 
-# 5. The actual AlternateContactMethod row(s) for this ID.
-Show-QueryResult -Title "AlternateContactMethod row(s) for $IdNumber" -Query @"
-SELECT *
-FROM AlternateContactMethod
-WHERE ID_NUM IN ($idList);
+# 3. Alternate contact rows, joined the way the script joins them:
+#    AlternateContactMethod.NameMasterAppID = NAME_MASTER.APPID.
+Show-QueryResult -Title 'AlternateContactMethod for that APPID' -Query @"
+SELECT a.AppID, a.NameMasterAppID, a.AlternateContact,
+       a.AlternateContactTypeDefAppID, a.INSTITUTION_EMAIL,
+       a.IsPreferred, a.IsActive, a.NOTIFICATION_ENABLED
+FROM AlternateContactMethod a
+JOIN NAME_MASTER nm ON nm.APPID = a.NameMasterAppID
+WHERE nm.ID_NUM = $idValue
+ORDER BY a.AlternateContactTypeDefAppID, a.IsPreferred DESC;
 "@
 
-# 6. Which AlternateContactTypeDefAppID values appear, so the '-1 = email'
-#    assumption can be checked rather than trusted.
-Show-QueryResult -Title 'AlternateContactMethod type distribution' -Query @"
-SELECT AlternateContactTypeDefAppID, COUNT(*) AS Rows
-FROM AlternateContactMethod
-GROUP BY AlternateContactTypeDefAppID
-ORDER BY Rows DESC;
+# 4. Phone view, keyed on ID_NUM.
+Show-QueryResult -Title 'OKWU_Phone_View for that ID_NUM' -Query @"
+SELECT p.NamePhoneMasterAppID, p.PhoneMasterAppID, p.phonetype, p.phone
+FROM OKWU_Phone_View p
+WHERE p.ID_NUM = $idValue;
 "@
 
-# 7. The exact query Alumni30Grace.ps1 runs, so a real ID can be verified
-#    end to end. Compare the four values against what J1's UI shows.
-Show-QueryResult -Title "Production query for $IdNumber" -List -Query @"
+# 5. The exact query Alumni30Grace.ps1 runs. Compare these four values against
+#    what Jenzabar One shows before trusting a live run.
+Show-QueryResult -Title "Production query for ID# $IdNumber" -List -Query @"
 SELECT
-    nm.ID_NUM   AS IdNumber,
-    nm.APPID    AS NameMasterAppID,
+    nm.ID_NUM     AS IdNumber,
+    nm.APPID      AS NameMasterAppID,
     nm.FIRST_NAME AS GivenName,
     nm.LAST_NAME  AS Surname,
     COALESCE(
         em.AlternateContact,
-        NULLIF(LTRIM(RTRIM(nm.EMAIL_ADDRESS)), '')
+        CASE
+            WHEN nm.EMAIL_ADDRESS NOT LIKE '%@okwu.edu'
+             AND nm.EMAIL_ADDRESS NOT LIKE '%@okwustudents.edu'
+            THEN NULLIF(LTRIM(RTRIM(nm.EMAIL_ADDRESS)), '')
+        END
     ) AS PersonalEmail,
     COALESCE(
         NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), nm.MOBILE_PHONE))), ''),
@@ -165,10 +154,12 @@ FROM NAME_MASTER nm
 OUTER APPLY (
     SELECT TOP 1 a.AlternateContact
     FROM AlternateContactMethod a
-    WHERE a.ID_NUM = nm.ID_NUM
+    WHERE a.NameMasterAppID = nm.APPID
       AND a.AlternateContactTypeDefAppID = -1
       AND a.AlternateContact LIKE '%@%'
       AND ISNULL(a.INSTITUTION_EMAIL, 'N') <> 'Y'
+      AND a.AlternateContact NOT LIKE '%@okwu.edu'
+      AND a.AlternateContact NOT LIKE '%@okwustudents.edu'
     ORDER BY a.IsPreferred DESC, a.NOTIFICATION_ENABLED DESC, a.AlternateContact
 ) em
 OUTER APPLY (
@@ -181,7 +172,7 @@ OUTER APPLY (
                  ELSE 1
              END
 ) ph
-WHERE nm.ID_NUM = $($idForms[0]);
+WHERE nm.ID_NUM = $idValue;
 "@
 
 Write-Host ""

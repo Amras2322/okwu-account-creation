@@ -112,11 +112,11 @@ The J1PRD schema is confirmed (probed 2026-12):
 | Field | Source |
 | --- | --- |
 | `GivenName` / `Surname` | `NAME_MASTER.FIRST_NAME` / `LAST_NAME` |
-| `NameMasterAppID` | `NAME_MASTER.APPID` (int - there is no `NAME_MASTER_APPID`) |
-| `PersonalEmail` | `AlternateContactMethod` type `-1` where `INSTITUTION_EMAIL <> 'Y'` (personal), else `NAME_MASTER.EMAIL_ADDRESS` |
+| `NameMasterAppID` | `NAME_MASTER.APPID` (int) - the key `AlternateContactMethod.NameMasterAppID` joins on. The Jenzabar "ID #" is `ID_NUM`; they are different numbers (Michael Huffman: `ID_NUM` 7347, `APPID` 135230). There is no `NAME_MASTER_APPID` |
+| `PersonalEmail` | `AlternateContactMethod` type `-1` where `INSTITUTION_EMAIL <> 'Y'` and not an `okwu.edu`/`okwustudents.edu` address, else `NAME_MASTER.EMAIL_ADDRESS` if non-institutional |
 | `MobilePhone` | `NAME_MASTER.MOBILE_PHONE`, else `OKWU_Phone_View.phone` |
 
-`ID_NUM` and `APPID` are `int`, so the zero-padding the AD lookups need is irrelevant here.
+`ID_NUM` and `APPID` are `int`, so the zero-padding the AD lookups need is irrelevant here. Compare with `= <int>`: quoted `IN()` forms returned no rows for an ID that `= <int>` returns.
 
 To check a real person end to end, run the probe - its last section executes the exact query the script runs:
 
