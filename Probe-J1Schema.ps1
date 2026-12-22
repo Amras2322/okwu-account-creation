@@ -145,5 +145,44 @@ GROUP BY AlternateContactTypeDefAppID
 ORDER BY Rows DESC;
 "@
 
+# 7. The exact query Alumni30Grace.ps1 runs, so a real ID can be verified
+#    end to end. Compare the four values against what J1's UI shows.
+Show-QueryResult -Title "Production query for $IdNumber" -List -Query @"
+SELECT
+    nm.ID_NUM   AS IdNumber,
+    nm.APPID    AS NameMasterAppID,
+    nm.FIRST_NAME AS GivenName,
+    nm.LAST_NAME  AS Surname,
+    COALESCE(
+        em.AlternateContact,
+        NULLIF(LTRIM(RTRIM(nm.EMAIL_ADDRESS)), '')
+    ) AS PersonalEmail,
+    COALESCE(
+        NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), nm.MOBILE_PHONE))), ''),
+        ph.phone
+    ) AS MobilePhone
+FROM NAME_MASTER nm
+OUTER APPLY (
+    SELECT TOP 1 a.AlternateContact
+    FROM AlternateContactMethod a
+    WHERE a.ID_NUM = nm.ID_NUM
+      AND a.AlternateContactTypeDefAppID = -1
+      AND a.AlternateContact LIKE '%@%'
+      AND ISNULL(a.INSTITUTION_EMAIL, 'N') <> 'Y'
+    ORDER BY a.IsPreferred DESC, a.NOTIFICATION_ENABLED DESC, a.AlternateContact
+) em
+OUTER APPLY (
+    SELECT TOP 1 p.phone
+    FROM OKWU_Phone_View p
+    WHERE p.ID_NUM = nm.ID_NUM
+      AND LTRIM(RTRIM(ISNULL(p.phone, ''))) <> ''
+    ORDER BY CASE
+                 WHEN p.phonetype LIKE '%cell%' OR p.phonetype LIKE '%mobile%' THEN 0
+                 ELSE 1
+             END
+) ph
+WHERE nm.ID_NUM = $($idForms[0]);
+"@
+
 Write-Host ""
 Write-Host 'Probe complete. Paste this whole output back.' -ForegroundColor Green

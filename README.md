@@ -107,15 +107,26 @@ The J1 lookup uses `Invoke-Sqlcmd` with the minimal parameter set (`-Query`, `-S
 
 ### Verifying the J1 query
 
-The `Get-J1User` query in `Alumni30Grace.ps1` is only partly verified. `AlternateContactMethod` and `NAME_MASTER` resolve, but `TELEPHONE` does **not** exist in `J1PRD`, so the phone lookup is a placeholder. Run the read-only probe on `adsync` and paste its output back:
+The J1PRD schema is confirmed (probed 2026-12):
+
+| Field | Source |
+| --- | --- |
+| `GivenName` / `Surname` | `NAME_MASTER.FIRST_NAME` / `LAST_NAME` |
+| `NameMasterAppID` | `NAME_MASTER.APPID` (int - there is no `NAME_MASTER_APPID`) |
+| `PersonalEmail` | `AlternateContactMethod` type `-1` where `INSTITUTION_EMAIL <> 'Y'` (personal), else `NAME_MASTER.EMAIL_ADDRESS` |
+| `MobilePhone` | `NAME_MASTER.MOBILE_PHONE`, else `OKWU_Phone_View.phone` |
+
+`ID_NUM` and `APPID` are `int`, so the zero-padding the AD lookups need is irrelevant here.
+
+To check a real person end to end, run the probe - its last section executes the exact query the script runs:
 
 ```powershell
-.\Probe-J1Schema.ps1 -IdNumber 7347
+.\Probe-J1Schema.ps1 -IdNumber <real-id>
 ```
 
-It uses `System.Data.SqlClient` directly, because `Invoke-Sqlcmd` throws `FileNotFoundException: Azure.Core, Version=1.35.0.0` when called from inside a script on `adsync` (the same call works at the prompt). It reports the tables that key on `ID_NUM` and carry phone/email columns, the `NAME_MASTER` columns and row, and the `AlternateContactMethod` rows and type distribution.
+It uses `System.Data.SqlClient` directly, because `Invoke-Sqlcmd` throws `FileNotFoundException: Azure.Core, Version=1.35.0.0` when called from inside a script on `adsync` (the same call works at the prompt).
 
-Until the phone table is confirmed, `-CsvPath` accepts a one-row CSV with the feed headers (`GivenName, Surname, employeeID, PersonalEmail, MobilePhone, NameMasterAPPID`) and skips the J1 lookup entirely.
+`-CsvPath` still accepts a one-row CSV with the feed headers (`GivenName, Surname, employeeID, PersonalEmail, MobilePhone, NameMasterAPPID`) and skips the J1 lookup entirely.
 
 ## Requirements
 

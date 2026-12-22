@@ -216,55 +216,59 @@ function Invoke-J1QueryDirect {
     }
 }
 
-# Best effort. TELEPHONE is a placeholder table name; a failure here only
-# means no mobile method is seeded, and the caller warns about it.
-function Get-J1MobilePhone {
-    param([string]$IdList)
-
-    $query = @"
-SELECT TOP 1 t.PHONE_NUMBER AS MobilePhone
-FROM TELEPHONE t
-WHERE t.ID_NUM IN ($IdList)
-  AND t.PHONE_TYPE IN ('CELL', 'MOBILE', 'C')
-ORDER BY t.PRIMARY_FLAG DESC, t.PHONE_NUMBER
-"@
-
-    try {
-        $rows = @(Invoke-J1Query -Query $query)
-        if ($rows.Count -gt 0) { return ([string]$rows[0].MobilePhone).Trim() }
-    }
-    catch {
-        Write-Verbose "J1 phone lookup failed: $($_.Exception.Message)"
-    }
-    return ''
-}
-
+# Schema confirmed against J1PRD (2026-12):
+#   NAME_MASTER  ID_NUM int, APPID int, FIRST_NAME, LAST_NAME,
+#                EMAIL_ADDRESS varchar(60), MOBILE_PHONE numeric
+#   AlternateContactMethod  ID_NUM, AlternateContact, AlternateContactTypeDefAppID,
+#                INSTITUTION_EMAIL, IsPreferred, NOTIFICATION_ENABLED
+#                (-1 is the email type: 47,687 rows)
+#   OKWU_Phone_View  ID_NUM, phonetype, phone  (fallback when MOBILE_PHONE is empty)
+# TELEPHONE and NAME_MASTER_APPID do not exist; APPID is the int the pipeline
+# writes to AlternateContactMethod.NameMasterAppID.
 function Get-J1User {
     param([string]$Id)
 
     $normalized = Get-NormalizedEmployeeId $Id
-    $forms = Get-EmployeeIdForms $normalized
-    # $Id is validated as digits-only by the parameter block, and every form is
-    # derived from it, so there is nothing to inject here.
-    $idList = ($forms | ForEach-Object { "'$_'" }) -join ','
+    # ID_NUM is int, so the zero-padded form is unnecessary and would only
+    # force a conversion. $Id is validated as digits-only by the parameter
+    # block, so there is nothing to inject here.
+    $idList = [string][int]$normalized
 
     $query = @"
 SELECT
-    nm.ID_NUM            AS IdNumber,
-    nm.NAME_MASTER_APPID AS NameMasterAppID,
-    nm.FIRST_NAME        AS GivenName,
-    nm.LAST_NAME         AS Surname,
-    em.AlternateContact  AS PersonalEmail
+    nm.ID_NUM   AS IdNumber,
+    nm.APPID    AS NameMasterAppID,
+    nm.FIRST_NAME AS GivenName,
+    nm.LAST_NAME  AS Surname,
+    COALESCE(
+        em.AlternateContact,
+        NULLIF(LTRIM(RTRIM(nm.EMAIL_ADDRESS)), '')
+    ) AS PersonalEmail,
+    COALESCE(
+        NULLIF(LTRIM(RTRIM(CONVERT(varchar(20), nm.MOBILE_PHONE))), ''),
+        ph.phone
+    ) AS MobilePhone
 FROM NAME_MASTER nm
 OUTER APPLY (
     SELECT TOP 1 a.AlternateContact
     FROM AlternateContactMethod a
     WHERE a.ID_NUM = nm.ID_NUM
-      AND a.AlternateContactTypeDefAppID = '-1'
+      AND a.AlternateContactTypeDefAppID = -1
       AND a.AlternateContact LIKE '%@%'
-    ORDER BY a.NOTIFICATION_ENABLED DESC, a.AlternateContact
+      AND ISNULL(a.INSTITUTION_EMAIL, 'N') <> 'Y'
+    ORDER BY a.IsPreferred DESC, a.NOTIFICATION_ENABLED DESC, a.AlternateContact
 ) em
-WHERE nm.ID_NUM IN ($idList)
+OUTER APPLY (
+    SELECT TOP 1 p.phone
+    FROM OKWU_Phone_View p
+    WHERE p.ID_NUM = nm.ID_NUM
+      AND LTRIM(RTRIM(ISNULL(p.phone, ''))) <> ''
+    ORDER BY CASE
+                 WHEN p.phonetype LIKE '%cell%' OR p.phonetype LIKE '%mobile%' THEN 0
+                 ELSE 1
+             END
+) ph
+WHERE nm.ID_NUM = $idList
 "@
 
     $rows = @(Invoke-J1Query -Query $query)
@@ -277,13 +281,8 @@ WHERE nm.ID_NUM IN ($idList)
             GivenName       = ([string]$row.GivenName).Trim()
             Surname         = ([string]$row.Surname).Trim()
             PersonalEmail   = ([string]$row.PersonalEmail).Trim()
-            MobilePhone     = ''
+            MobilePhone     = ([string]$row.MobilePhone).Trim()
         }
-    }
-
-    if ($people.Count -gt 0) {
-        $mobile = Get-J1MobilePhone -IdList $idList
-        foreach ($person in $people) { $person.MobilePhone = $mobile }
     }
 
     return $people
