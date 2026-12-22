@@ -33,7 +33,9 @@ NewStudentsAccounts-auto.csv
 
 Reads `NewStudentsAccounts-auto.csv`, creates enabled AD accounts and places them in the OU for their department (Traditional, Concurrent, AGS/GPS, NonDegree, Online, Cross Training, Alumni). Sets `extensionAttribute1` (personal email), `extensionAttribute2` (raw mobile), and `employeeNumber` (for PaperCut), and adds the department security group plus `StudentGroup`.
 
-Identity is `employeeID`, not name. If the ID already has an account, no duplicate is created. If the base `First.Last` username belongs to a different student, a number is appended (`First.Last1`, `First.Last2`, ...). Ambiguous rows are skipped and emailed to support in a collision report. After creating accounts, it runs an AAD Connect delta sync and waits up to 15 minutes for the new users to appear in Entra.
+Identity is `employeeID`, not name. If the ID already has an account, no duplicate is created. If the base `First.Last` username belongs to a different student, a number is appended (`First.Last1`, `First.Last2`, ...). Ambiguous rows are skipped and reported in the transcript. After creating accounts, it runs an AAD Connect delta sync and waits up to 15 minutes for the new users to appear in Entra.
+
+A username may not exceed 20 characters (AD's `sAMAccountName` limit) and may not contain spaces or characters a UPN rejects. When `First.Last` is too long, the username falls back to the first first name and the first last name: `Christian Sanchez Phillips` becomes `Christian.Sanchez`, while `Christian SanchezPhillips` (one word, still 25 characters) becomes `Christian.SanchezPhi`. Under the limit nothing is dropped, only invalid characters are removed (`Mary Ann Smith` -> `MaryAnn.Smith`). Numbered namesake suffixes share the same 20 characters, so `Christian.SanchezPhi` + 1 is `Christian.SanchezPh1`. Rows that fail to create are emailed to support from stage 01, with the AD error, instead of surfacing later as "User does not exist in AD".
 
 ### 02 - Sync phone and email attributes
 
@@ -60,6 +62,8 @@ Separate script for `NewStudentsAccounts-ReAdmit.csv`, not part of the hourly ru
 | `03-ImportEntraMethods.ps1` | Write phone/email authentication methods to Entra ID |
 | `04-ProvisionJenzabar.ps1` | Provision Jenzabar SQL and send the welcome email |
 | `05-ReAdmitAccounts.ps1` | Reactivate returning students and run the pipeline |
+
+Usernames in `01`, `04`, and `05` are built by the same three helpers (`Get-NamePart`, `Get-BaseSamAccountName`, `Get-SamAccountNameCandidate`). The block is duplicated in each script on purpose: the scripts are deployed by copying them to `C:\Account_Creation`, so there is no shared module to import. Keep the three copies identical when changing the convention.
 | `NewStudentsAccounts-auto.csv` | New student feed (not in git) |
 | `NewStudentsAccounts-ReAdmit.csv` | Readmit feed (not in git) |
 | `EntraMethods.csv` | Generated handoff between 02 and 03 |

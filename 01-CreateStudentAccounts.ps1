@@ -22,6 +22,7 @@ $newUpnList = @()
 $collisions        = [System.Collections.Generic.List[object]]::new()
 $readmitCandidates = [System.Collections.Generic.List[object]]::new()
 $reviewCandidates  = [System.Collections.Generic.List[object]]::new()
+$creationFailures  = [System.Collections.Generic.List[object]]::new()
 
 # Names handed out earlier in this run. Get-ADUser can miss an account created
 # moments ago if the write and the read land on different domain controllers,
@@ -87,6 +88,77 @@ function Test-ADAccountNameAvailable {
     return (-not $existingObject)
 }
 
+# --- Username length and compound names -----------------------------------------
+# A username is FirstName.Surname. AD's sAMAccountName is limited to 20
+# characters, which "Christian.SanchezPhillips" (25) cannot fit, and feeds also
+# carry compound names ("Mary Ann", "Sanchez Phillips", "Smith-Jones"). When
+# FirstName.Surname is too long, fall back to the first token of each name
+# ("Mary.Sanchez") so the username still reads First.Last instead of being cut
+# mid-word. Kept identical in 01-CreateStudentAccounts.ps1,
+# 04-ProvisionJenzabar.ps1 and 05-ReAdmitAccounts.ps1.
+$SamAccountNameMaxLength = 20
+
+# One name as it can appear in a username. Only characters a UPN may carry are
+# kept (letters, digits, dot, dash, underscore, apostrophe): a space or a
+# character such as , ; : | = < > " / \ makes New-ADUser fail even when the
+# name is short enough. "Mary Ann" -> "MaryAnn", "St. John" -> "St.John",
+# "O'Brien" and "Smith-Jones" are left alone. With -FirstTokenOnly, a compound
+# name is cut to its first word ("Mary Ann" -> "Mary", "Smith-Jones" ->
+# "Smith").
+function Get-NamePart {
+    param(
+        [string]$Name,
+        [switch]$FirstTokenOnly
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
+    $value = $Name.Trim()
+    if ($FirstTokenOnly) {
+        $value = @($value -split '[\s\-]+' | Where-Object { $_ })[0]
+    }
+    $value = ($value -replace "[^\p{L}\p{N}._'-]", '')
+    return $value.Trim('.')
+}
+
+# The username this student gets under the convention: FirstName.Surname when
+# it fits, otherwise the first first name and the first last name
+# ("Christian Sanchez Phillips" -> Christian.Sanchez), always at most
+# $SamAccountNameMaxLength characters.
+function Get-BaseSamAccountName {
+    param([string]$GivenName, [string]$Surname)
+
+    $given = Get-NamePart $GivenName
+    $family = Get-NamePart $Surname
+
+    $fullName = "$given.$family"
+    if ($fullName.Length -le $SamAccountNameMaxLength) { return $fullName }
+
+    $reduced = "$(Get-NamePart $GivenName -FirstTokenOnly).$(Get-NamePart $Surname -FirstTokenOnly)"
+    if ($reduced.Length -le $SamAccountNameMaxLength) { return $reduced }
+
+    return $reduced.Substring(0, $SamAccountNameMaxLength).Trim('.')
+}
+
+# Numbered namesake suffix that stays inside the limit: the stem gives up
+# exactly the room the digits need, so "Christian.SanchezPhillips" + 1 becomes
+# "Christian.SanchezPh1" instead of an invalid 26-character name.
+function Get-SamAccountNameCandidate {
+    param(
+        [string]$BaseSamAccountName,
+        [int]$Suffix = 0
+    )
+
+    $suffixText = if ($Suffix -gt 0) { "$Suffix" } else { '' }
+    $room = $SamAccountNameMaxLength - $suffixText.Length
+    $stem = if ($BaseSamAccountName.Length -gt $room) {
+        $BaseSamAccountName.Substring(0, $room)
+    }
+    else {
+        $BaseSamAccountName
+    }
+    return "$($stem.TrimEnd('.'))$suffixText"
+}
+
 # Loop through each row containing user details in the CSV file
 foreach ($User in $ADUsers) {
     try {
@@ -127,12 +199,13 @@ foreach ($User in $ADUsers) {
         #   1. If any account already carries this employeeID, the student already
         #      has an account - never create a second one. Report it so a returning
         #      student's row can go through 05-ReAdmitAccounts.ps1.
-        #   2. Otherwise, if the base username (GivenName.Surname) is taken, the
-        #      holder is a namesake - a different person. Append a number:
-        #      John.Smith, John.Smith1, John.Smith2, ...
+        #   2. Otherwise, if the base username (GivenName.Surname, reduced to the
+        #      first token of each name when it would exceed AD's 20-character
+        #      sAMAccountName limit) is taken, the holder is a namesake - a
+        #      different person. Append a number: John.Smith, John.Smith1, ...
         #   3. If the existing holder has no employeeID to compare against, do not
         #      guess: skip and report for manual review.
-        $BaseSamAccountName = "$($User.givenName).$($User.SurName)"
+        $BaseSamAccountName = Get-BaseSamAccountName -GivenName $User.givenName -Surname $User.SurName
         $BaseName = "$($User.GivenName) $($User.Surname)"
 
         $SamAccountName = $BaseSamAccountName
@@ -204,7 +277,7 @@ foreach ($User in $ADUsers) {
             $suffix = 1
             $resolved = $false
             while (-not $resolved) {
-                $candidateSam = "$BaseSamAccountName$suffix"
+                $candidateSam = Get-SamAccountNameCandidate -BaseSamAccountName $BaseSamAccountName -Suffix $suffix
                 $candidateName = "$BaseName $suffix"
                 if (Test-ADAccountNameAvailable -SamAccountName $candidateSam -UserPrincipalName "$candidateSam@$UPN" -Name $candidateName -OU $OU) {
                     $SamAccountName = $candidateSam
@@ -335,7 +408,15 @@ foreach ($User in $ADUsers) {
         }
     }
     catch {
-        # Handle any errors that occur during account creation
+        # Handle any errors that occur during account creation. Record it so the
+        # run reports it to support: an account that never reaches AD is later
+        # only seen by 04 as "User does not exist in AD" with no cause.
+        $creationFailures.Add([PSCustomObject]@{
+            Name           = $BaseName
+            SamAccountName = $SamAccountName
+            CSVEmployeeID  = "$($User.employeeID)"
+            Reason         = "$($_.Exception.Message)"
+        })
         Write-Host "Failed to create user $SamAccountName - $_" -ForegroundColor Red
     }
 }
@@ -361,6 +442,40 @@ if ($collisions.Count -gt 0 -or $readmitCandidates.Count -gt 0 -or $reviewCandid
     if ($reviewCandidates.Count -gt 0) {
         Write-Host "  Skipped, needs manual review:" -ForegroundColor Yellow
         $reviewCandidates | Format-Table Name, CSVEmployeeID, SamAccountName, Reason, ExistingDN -AutoSize | Out-String | Write-Host
+    }
+}
+
+# A row that failed here never reached AD, so 04 later reports it as "User does
+# not exist in AD" with no clue why. Report the real error at the stage that
+# caused it.
+if ($creationFailures.Count -gt 0) {
+    Write-Host ""
+    Write-Host "Account creation failed for $($creationFailures.Count) row(s):" -ForegroundColor Red
+    $creationFailures | Format-Table Name, SamAccountName, CSVEmployeeID, Reason -AutoSize | Out-String | Write-Host
+
+    $failureLines = $creationFailures | ForEach-Object {
+        "$($_.Name) ($($_.SamAccountName), employeeID $($_.CSVEmployeeID)): $($_.Reason)"
+    }
+    $failureBody = @"
+Account creation failed for $($creationFailures.Count) student(s) in this run.
+
+$($failureLines -join "`n")
+
+These accounts do not exist in AD, so 04-ProvisionJenzabar will report them as
+missing. Fix the cause and re-run 01-CreateStudentAccounts.ps1.
+"@
+
+    try {
+        Send-MailMessage `
+            -To "support@okwu.edu" `
+            -From "accounts@okwu.edu" `
+            -Subject "Account creation failed for $($creationFailures.Count) student(s)" `
+            -Body $failureBody `
+            -SmtpServer "10.0.5.16"
+        Write-Host "Creation failure report emailed to support@okwu.edu" -ForegroundColor Cyan
+    }
+    catch {
+        Write-Warning "Could not email the creation failure report: $($_.Exception.Message)"
     }
 }
 
