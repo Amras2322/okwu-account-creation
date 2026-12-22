@@ -23,10 +23,10 @@
     the MyOKWU forgot-password flow.
 
     EXAMPLE USE (dry run - no AD writes, no pipeline run)
-        .\Alumni30Grace.ps1 -IdNumber 190699 -Reason "TICKET-1234 transcript request" -WhatIf
+        .\Alumni30Grace.ps1 -IdNumber 190699 -WhatIf
 
     EXAMPLE USE (real run)
-        .\Alumni30Grace.ps1 -IdNumber 190699 -Reason "TICKET-1234 transcript request"
+        .\Alumni30Grace.ps1 -IdNumber 190699
 #>
 
 [CmdletBinding(SupportsShouldProcess = $true)]
@@ -35,11 +35,6 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^\d+$')]
     [string]$IdNumber,
-
-    # Why this account is being created. Lands in the transcript and any
-    # support email so the run is auditable.
-    [Parameter(Mandatory = $true)]
-    [string]$Reason,
 
     # Escape hatch: a one-row CSV with the same headers the feed uses
     # (GivenName, Surname, employeeID, PersonalEmail, MobilePhone,
@@ -175,6 +170,8 @@ function Get-J1User {
 
     $normalized = Get-NormalizedEmployeeId $Id
     $forms = Get-EmployeeIdForms $normalized
+    # $Id is validated as digits-only by the parameter block, and every form is
+    # derived from it, so there is nothing to inject here.
     $idList = ($forms | ForEach-Object { "'$_'" }) -join ','
 
     $query = @"
@@ -204,9 +201,11 @@ OUTER APPLY (
 WHERE nm.ID_NUM IN ($idList)
 "@
 
+    # Same call as 04-ProvisionJenzabar.ps1. -EncryptConnection is omitted: it is
+    # deprecated in SqlServer v22, which encrypts by default anyway.
     $rows = @(Invoke-Sqlcmd -Query $query -ServerInstance $serverName -Database $databaseName `
             -QueryTimeout 0 -SuppressProviderContextWarning -OutputSqlErrors $true `
-            -EncryptConnection -TrustServerCertificate -ErrorAction Stop)
+            -TrustServerCertificate -ErrorAction Stop)
 
     return $rows
 }
@@ -220,7 +219,6 @@ WHERE nm.ID_NUM IN ($idList)
 Write-Host ""
 Write-Host "=== Alumni 30Grace account creation ===" -ForegroundColor Cyan
 Write-Host "ID#:    $IdNumber"
-Write-Host "Reason: $Reason"
 
 $normalizedId = Get-NormalizedEmployeeId $IdNumber
 $idForms      = Get-EmployeeIdForms $normalizedId
@@ -420,7 +418,7 @@ catch {
     try {
         Send-MailMessage -To 'support@okwu.edu' -From 'accounts@okwu.edu' `
             -Subject "Alumni 30Grace creation failed - $SamAccountName" `
-            -Body "Failed to create $Name ($SamAccountName, ID# $IdNumber) for $Reason.`n`nError: $($_.Exception.Message)" `
+            -Body "Failed to create $Name ($SamAccountName, ID# $IdNumber).`n`nError: $($_.Exception.Message)" `
             -SmtpServer $SmtpServer
     }
     catch { Write-Warning "Could not email support: $($_.Exception.Message)" }
@@ -451,7 +449,6 @@ $handoff = @"
     1. https://my.okwu.edu  ->  Login  ->  Forgot Password
     2. Enter the username above
     3. Complete MFA self-registration (SMS or email)
-  Reason logged: $Reason
 =======================================================
 "@
 Write-Host $handoff -ForegroundColor Cyan
