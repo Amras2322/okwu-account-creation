@@ -95,8 +95,8 @@ A small number of alumni need a transcript but exist only in Jenzabar One - neve
 Run on `adsync` in an elevated session:
 
 ```powershell
-.\Alumni30Grace.ps1 -IdNumber 190699 -Reason "TICKET-1234 transcript request" -WhatIf
-.\Alumni30Grace.ps1 -IdNumber 190699 -Reason "TICKET-1234 transcript request"
+.\Alumni30Grace.ps1 -IdNumber 190699 -WhatIf
+.\Alumni30Grace.ps1 -IdNumber 190699
 ```
 
 It looks the person up in `J1PRD` by ID#, **hard stops** if AD already has an account for that `employeeID`/`employeeNumber` (that is a returning student - use `05`), prints the full plan, and requires a typed `YES`. It then creates the account in `OU=Alumni 30Grace,DC=okwu,DC=edu` with `Department=Alumni`, `StudentGroup` and `StudentWireless` - the baseline every current 30Grace member shares - and hands off to `02 -> 03 -> 04` exactly like the pipeline. Missing personal email or mobile is a warning, not a stop: MFA is self-registered through SSPR.
